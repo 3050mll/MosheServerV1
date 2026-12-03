@@ -7,6 +7,7 @@ Do not put the key in this file or commit it to GitHub.
 """
 
 import io
+import math
 import os
 import wave
 from datetime import date, datetime
@@ -22,7 +23,7 @@ app = FastAPI(
         "Shabbat information, Hebrew announcement text, and Gemini 2.5 TTS "
         "audio for Petah Tikva. Shabbat data supplied by Hebcal.com (CC BY 4.0)."
     ),
-    version="0.4.1",
+    version="0.5.1",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -272,6 +273,84 @@ async def generate_gemini_pcm(text: str) -> bytes:
     return pcm
 
 
+
+def convert_pcm_24k_s16_to_16k_u8(pcm_24k_s16le: bytes) -> bytes:
+    """
+    Convert raw 24kHz mono signed 16-bit little-endian PCM to
+    16kHz mono unsigned 8-bit PCM, matching the proven ESP32 DAC test format.
+
+    Uses a windowed-sinc low-pass resampler before rate conversion to reduce
+    aliasing. Output is headerless raw PCM (one unsigned byte per sample).
+    """
+    if len(pcm_24k_s16le) < 4:
+        raise HTTPException(status_code=502, detail="Gemini PCM payload is too short.")
+    if len(pcm_24k_s16le) % 2:
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini PCM payload is not aligned to 16-bit samples.",
+        )
+
+    # Gemini's successful 2.5 TTS response used 24kHz, mono, 16-bit PCM.
+    sample_count = len(pcm_24k_s16le) // 2
+    samples = [
+        int.from_bytes(pcm_24k_s16le[i:i + 2], byteorder="little", signed=True)
+        for i in range(0, len(pcm_24k_s16le), 2)
+    ]
+
+    input_rate = 24000.0
+    output_rate = 16000.0
+    ratio = input_rate / output_rate  # 1.5 input samples per output sample
+
+    # Low-pass cutoff is slightly below the 8kHz Nyquist limit of 16kHz audio.
+    cutoff_cycles_per_input_sample = 0.30  # 7.2kHz at 24kHz input
+    radius = 16
+
+    output_count = int(round(sample_count / ratio))
+    output = bytearray(output_count)
+
+    for out_index in range(output_count):
+        center = out_index * ratio
+        first = max(0, int(math.floor(center)) - radius + 1)
+        last = min(sample_count - 1, int(math.floor(center)) + radius)
+
+        weighted_sum = 0.0
+        weight_total = 0.0
+
+        for input_index in range(first, last + 1):
+            distance = input_index - center
+            abs_distance = abs(distance)
+            if abs_distance >= radius:
+                continue
+
+            # Ideal low-pass impulse response.
+            argument = 2.0 * cutoff_cycles_per_input_sample * distance
+            if abs(argument) < 1e-12:
+                sinc = 1.0
+            else:
+                sinc = math.sin(math.pi * argument) / (math.pi * argument)
+
+            ideal = 2.0 * cutoff_cycles_per_input_sample * sinc
+
+            # Raised-cosine (Hann) window.
+            window = 0.5 * (1.0 + math.cos(math.pi * distance / radius))
+            weight = ideal * window
+
+            weighted_sum += samples[input_index] * weight
+            weight_total += weight
+
+        filtered = weighted_sum / weight_total if abs(weight_total) > 1e-12 else 0.0
+
+        # Map signed 16-bit [-32768, 32767] to unsigned 8-bit [0, 255].
+        value = int(round(filtered / 256.0 + 128.0))
+        if value < 0:
+            value = 0
+        elif value > 255:
+            value = 255
+        output[out_index] = value
+
+    return bytes(output)
+
+
 def pcm_to_wav(pcm: bytes) -> bytes:
     """Wrap raw mono 24kHz signed 16-bit PCM in a standard WAV container."""
     output = io.BytesIO()
@@ -287,7 +366,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "Hebcal + Hebrew message + Gemini 2.5 Flash Preview TTS",
+        "stage": "Hebcal + Gemini 2.5 TTS + ESP32-compatible PCM",
         "location": LOCATION["name"],
     }
 
@@ -330,6 +409,94 @@ async def get_tts(
         "X-Audio-Model": GEMINI_MODEL,
         "X-Audio-Voice": GEMINI_VOICE,
         "X-Audio-Format": "PCM 24000Hz mono 16-bit wrapped as WAV",
+    }
+    return Response(content=wav_data, media_type="audio/wav", headers=headers)
+
+
+
+
+def pcm_u8_to_wav(pcm_u8: bytes) -> bytes:
+    """Wrap 16kHz mono unsigned 8-bit PCM in a standard WAV container."""
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(1)
+        wav.setframerate(16000)
+        wav.writeframes(pcm_u8)
+    return output.getvalue()
+
+
+@app.get(
+    "/tts/esp32",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {"application/octet-stream": {}},
+            "description": (
+                "Headerless PCM for the ESP32 internal DAC: "
+                "16kHz, mono, unsigned 8-bit."
+            ),
+        }
+    },
+)
+async def get_tts_esp32(
+    dt: Optional[date] = Query(default=None, description="Optional date YYYY-MM-DD.")
+):
+    """
+    Generate the Hebrew Shabbat announcement with Gemini TTS,
+    then convert it to the PCM format already tested successfully on ESP32:
+    16kHz mono unsigned 8-bit, raw bytes without a WAV header.
+    """
+    announcement = await build_announcement(dt)
+    source_pcm = await generate_gemini_pcm(announcement["text"])
+    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+
+    headers = {
+        "Content-Disposition": 'attachment; filename="shabbat_16000_mono_u8.pcm"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "PCM unsigned 8-bit, mono, 16000 Hz, raw",
+        "X-Audio-Source-Format": "PCM signed 16-bit little-endian, mono, 24000 Hz",
+        "X-Audio-Sample-Count": str(len(esp32_pcm)),
+        "X-Audio-Duration-Seconds": f"{len(esp32_pcm) / 16000.0:.3f}",
+    }
+    return Response(
+        content=esp32_pcm,
+        media_type="application/octet-stream",
+        headers=headers,
+    )
+
+
+
+@app.get(
+    "/tts/esp32.wav",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {"audio/wav": {}},
+            "description": "Browser-playable WAV converted to ESP32 DAC format: 16kHz mono unsigned 8-bit.",
+        }
+    },
+)
+async def get_tts_esp32_wav(
+    dt: Optional[date] = Query(default=None, description="Optional date YYYY-MM-DD.")
+):
+    """
+    Same ESP32-compatible audio as /tts/esp32, but wrapped in a WAV header
+    so it can be previewed directly in a browser or desktop media player.
+    """
+    announcement = await build_announcement(dt)
+    source_pcm = await generate_gemini_pcm(announcement["text"])
+    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+    wav_data = pcm_u8_to_wav(esp32_pcm)
+
+    headers = {
+        "Content-Disposition": 'inline; filename="shabbat_16000_mono_u8.wav"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "WAV containing unsigned 8-bit mono PCM, 16000 Hz",
     }
     return Response(content=wav_data, media_type="audio/wav", headers=headers)
 
