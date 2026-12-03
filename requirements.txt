@@ -1,1 +1,1 @@
-fastapi[all]
+fastapi[all]\nhttpx>=0.27,<1\n
