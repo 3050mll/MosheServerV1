@@ -504,11 +504,15 @@ async def fetch_weather_forecast() -> dict:
                 detail="WEATHERAPI_KEY is missing in Render Environment.",
             )
 
+        # WeatherAPI's `dt` parameter restricts the returned forecast to a
+        # particular date; it is NOT a start-date offset for a multi-day range.
+        # Fetch four calendar days (today + the next three), then select the
+        # three dates beginning tomorrow. This requires a plan that supports
+        # at least four forecast days (the user's current Business trial does).
         params = {
             "key": api_key,
             "q": f"{LOCATION['latitude']},{LOCATION['longitude']}",
-            "days": 3,
-            "dt": expected_first_day,
+            "days": 4,
             "aqi": "no",
             "alerts": "no",
         }
@@ -582,24 +586,39 @@ async def fetch_weather_forecast() -> dict:
         forecast_root = payload.get("forecast") or {}
         forecast_items = forecast_root.get("forecastday") or []
 
-        # We request dt=tomorrow and days=3, so the result should contain
-        # exactly the three days the user asked to hear about.
-        if len(forecast_items) < 3:
+        # WeatherAPI's forecast list starts with today. We asked for four
+        # calendar days so that after excluding today we have tomorrow + 2 days.
+        items_by_date = {
+            item.get("date"): item
+            for item in forecast_items
+            if isinstance(item, dict) and item.get("date")
+        }
+        required_dates = [tomorrow + timedelta(days=offset) for offset in range(3)]
+        missing_dates = [day.isoformat() for day in required_dates if day.isoformat() not in items_by_date]
+        if missing_dates:
             if cache_matches_current_days:
                 return {
                     **_weather_cache,
-                    "cache": {"status": "stale_fallback", "reason": "WeatherAPI returned fewer than 3 forecast days"},
+                    "cache": {
+                        "status": "stale_fallback",
+                        "reason": "WeatherAPI response did not contain all three requested future dates",
+                        "missing_dates": missing_dates,
+                    },
                 }
             raise HTTPException(
                 status_code=502,
-                detail=(
-                    "WeatherAPI returned fewer than three days. "
-                    "Check that the plan supports a three-day forecast starting tomorrow."
-                ),
+                detail={
+                    "source": "WeatherAPI.com",
+                    "message": "The forecast response does not include all three days starting tomorrow.",
+                    "missing_dates": missing_dates,
+                    "requested_days": [day.isoformat() for day in required_dates],
+                    "note": "The service needs a plan that provides at least four calendar forecast days (today plus the next three).",
+                },
             )
 
         forecast_days = []
-        for item in forecast_items[:3]:
+        for requested_date in required_dates:
+            item = items_by_date[requested_date.isoformat()]
             try:
                 forecast_date = date.fromisoformat(item["date"])
                 day_data = item["day"]
