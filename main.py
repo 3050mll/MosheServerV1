@@ -1,5 +1,5 @@
 """
-Shabbat Voice Server - Stage 3.1
+Shabbat Voice Server - V10.7 (non-blocking PCM conversion)
 Hebcal -> Hebrew announcement -> Gemini 2.5 Flash Preview TTS.
 
 The API key must be stored in Render Environment as GEMINI_API_KEY.
@@ -23,14 +23,15 @@ from fastapi.responses import Response
 app = FastAPI(
     title="Shabbat Voice Server",
     description=(
-        "Shabbat information, Petah Tikva weather forecasts, Hebrew announcements, "
-        "and Gemini TTS audio. Three-day weather forecasts are supplied by WeatherAPI.com."
+        "Shabbat information, Petah Tikva weather forecasts, Magen Avraham 72-minute zmanim, "
+        "Hebrew announcements, and Gemini TTS audio. Weather forecasts are supplied by WeatherAPI.com; zmanim by Hebcal."
     ),
-    version="0.9.0",
+    version="1.0.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
 WEATHERAPI_URL = "https://api.weatherapi.com/v1/forecast.json"
+HEBCAL_ZMANIM_URL = "https://www.hebcal.com/zmanim"
 GEMINI_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
@@ -704,7 +705,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V10.5: Hebcal + WeatherAPI.com + async cached weather TTS + ESP32 PCM",
+        "stage": "V11.0: Shabbat + WeatherAPI + MGA 72 zmanim + async Gemini TTS + ESP32 PCM",
         "location": LOCATION["name"],
     }
 
@@ -787,7 +788,7 @@ async def get_tts_esp32(
     """
     announcement = await build_announcement(dt)
     source_pcm = await generate_gemini_pcm(announcement["text"])
-    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+    esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
 
     headers = {
         "Content-Disposition": 'attachment; filename="shabbat_16000_mono_u8.pcm"',
@@ -826,7 +827,7 @@ async def get_tts_esp32_wav(
     """
     announcement = await build_announcement(dt)
     source_pcm = await generate_gemini_pcm(announcement["text"])
-    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+    esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
     wav_data = pcm_u8_to_wav(esp32_pcm)
 
     headers = {
@@ -871,6 +872,367 @@ async def get_weather_message():
 
 
 # ---------------------------
+# DAILY ZMANIM - MAGEN AVRAHAM, FIXED 72 MINUTES
+# ---------------------------
+
+ZMANIM_CACHE_TTL_SECONDS = 24 * 60 * 60
+_zmanim_cache: dict = {}
+_zmanim_cache_at: dict = {}
+_zmanim_cache_lock = asyncio.Lock()
+
+
+def _parse_hebcal_time(value: str) -> datetime:
+    """Parse an ISO-8601 local time returned by Hebcal."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Hebcal returned an invalid zmanim timestamp.") from exc
+
+
+def _round_time_hhmm(value: datetime) -> str:
+    """Round an aware local datetime to the nearest minute."""
+    if value.second >= 30 or (value.second == 29 and value.microsecond >= 500000):
+        value += timedelta(minutes=1)
+    return value.strftime("%H:%M")
+
+
+def _calculate_mga_72_times(sunrise: datetime, sunset: datetime) -> dict:
+    """Calculate the requested zmanim using a 72-minute MGA day.
+
+    The MGA day begins 72 fixed clock minutes before sunrise and ends
+    72 fixed clock minutes after sunset. The resulting interval is divided
+    into 12 equal sha'ot zmaniyot.
+    """
+    alot = sunrise - timedelta(minutes=72)
+    tzeit = sunset + timedelta(minutes=72)
+    day_seconds = (tzeit - alot).total_seconds()
+    if day_seconds <= 0:
+        raise HTTPException(status_code=502, detail="Hebcal returned an invalid sunrise/sunset interval.")
+
+    shaah_seconds = day_seconds / 12.0
+
+    def at_shaot(hours: float) -> datetime:
+        return alot + timedelta(seconds=shaah_seconds * hours)
+
+    raw = {
+        "alot_hashachar": alot,
+        "sunrise": sunrise,
+        "sof_zman_shema_mga": at_shaot(3.0),
+        "chatzot": at_shaot(6.0),
+        "mincha_gedola_mga": at_shaot(6.5),
+        "mincha_ketana_mga": at_shaot(9.5),
+        "plag_hamincha_mga": at_shaot(10.75),
+        "sunset": sunset,
+        "tzeit_hakochavim": tzeit,
+    }
+
+    labels = {
+        "alot_hashachar": "עלות השחר",
+        "sunrise": "נץ החמה",
+        "sof_zman_shema_mga": "סוף זמן קריאת שמע – מג״א",
+        "chatzot": "חצות היום",
+        "mincha_gedola_mga": "מנחה גדולה",
+        "mincha_ketana_mga": "מנחה קטנה",
+        "plag_hamincha_mga": "פלג המנחה",
+        "sunset": "שקיעת החמה",
+        "tzeit_hakochavim": "צאת הכוכבים",
+    }
+
+    times = {key: _round_time_hhmm(value) for key, value in raw.items()}
+    return {
+        "times": times,
+        "labels_he": labels,
+        "method": "Magen Avraham - fixed 72 minutes",
+        "method_he": "מגן אברהם – 72 דקות קבועות לפני הנץ ואחרי השקיעה",
+        "alot_minutes_before_sunrise": 72,
+        "tzeit_minutes_after_sunset": 72,
+        "shaah_zmanit_minutes": round(shaah_seconds / 60.0, 2),
+        "mga_day_length_minutes": round(day_seconds / 60.0, 2),
+    }
+
+
+async def fetch_mga_zmanim(dt: Optional[date] = None) -> dict:
+    """Fetch sunrise/sunset from Hebcal and calculate the day's MGA 72 zmanim."""
+    local_date = dt or datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+    cache_key = local_date.isoformat()
+    now = datetime.now(ZoneInfo(LOCATION["timezone"]))
+
+    async with _zmanim_cache_lock:
+        cached = _zmanim_cache.get(cache_key)
+        cached_at = _zmanim_cache_at.get(cache_key)
+        if cached and cached_at:
+            age = (now - cached_at).total_seconds()
+            if age < ZMANIM_CACHE_TTL_SECONDS:
+                return {
+                    **cached,
+                    "cache": {"status": "fresh", "age_minutes": round(age / 60, 1)},
+                }
+
+        params = {
+            "cfg": "json",
+            "latitude": LOCATION["latitude"],
+            "longitude": LOCATION["longitude"],
+            "tzid": LOCATION["timezone"],
+            "date": cache_key,
+            "sec": 1,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                response = await client.get(HEBCAL_ZMANIM_URL, params=params)
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Hebcal Zmanim request timed out.") from exc
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json()
+            except ValueError:
+                detail = exc.response.text[:500]
+            raise HTTPException(status_code=502, detail={"source": "Hebcal", "error": detail}) from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"Hebcal Zmanim request failed: {exc}") from exc
+
+        times = payload.get("times") or {}
+        if not times.get("sunrise") or not times.get("sunset"):
+            raise HTTPException(
+                status_code=502,
+                detail={"source": "Hebcal", "error": "The sunrise or sunset time is missing from the response."},
+            )
+
+        sunrise = _parse_hebcal_time(times["sunrise"])
+        sunset = _parse_hebcal_time(times["sunset"])
+        calculated = _calculate_mga_72_times(sunrise, sunset)
+
+        # If Hebcal also supplies its own MGA Shema value, expose it for
+        # diagnostics. The displayed value above is calculated from the same
+        # fixed-72-minute start/end interval, including all requested zmanim.
+        hebcal_shema = times.get("sofZmanShmaMGA")
+        if hebcal_shema:
+            calculated["hebcal_reference_sof_zman_shema_mga"] = _round_time_hhmm(
+                _parse_hebcal_time(hebcal_shema)
+            )
+
+        result = {
+            "status": "ok",
+            "date": cache_key,
+            "date_hebrew": hebrew_date_phrase(local_date),
+            "location": LOCATION["name"],
+            "timezone": LOCATION["timezone"],
+            "source": "Hebcal Zmanim API",
+            "method": calculated["method"],
+            "method_he": calculated["method_he"],
+            "calculation": {
+                "alot_minutes_before_sunrise": calculated["alot_minutes_before_sunrise"],
+                "tzeit_minutes_after_sunset": calculated["tzeit_minutes_after_sunset"],
+                "mga_day_length_minutes": calculated["mga_day_length_minutes"],
+                "shaah_zmanit_minutes": calculated["shaah_zmanit_minutes"],
+            },
+            "times": calculated["times"],
+            "labels_he": calculated["labels_he"],
+        }
+        if "hebcal_reference_sof_zman_shema_mga" in calculated:
+            result["hebcal_reference_sof_zman_shema_mga"] = calculated[
+                "hebcal_reference_sof_zman_shema_mga"
+            ]
+
+        _zmanim_cache[cache_key] = result
+        _zmanim_cache_at[cache_key] = now
+        return {**result, "cache": {"status": "updated", "age_minutes": 0}}
+
+
+async def build_zmanim_message(dt: Optional[date] = None) -> dict:
+    """Build a spoken Hebrew message with all requested MGA 72 zmanim."""
+    data = await fetch_mga_zmanim(dt)
+    times = data["times"]
+    parts = [
+        f"זמני היום ב{LOCATION['name']}, {data['date_hebrew']}, לפי שיטת המגן אברהם של 72 דקות."
+    ]
+    spoken_order = [
+        ("alot_hashachar", "עלות השחר"),
+        ("sunrise", "נץ החמה"),
+        ("sof_zman_shema_mga", "סוף זמן קריאת שמע לפי המגן אברהם"),
+        ("chatzot", "חצות היום"),
+        ("mincha_gedola_mga", "מנחה גדולה לפי המגן אברהם"),
+        ("mincha_ketana_mga", "מנחה קטנה לפי המגן אברהם"),
+        ("plag_hamincha_mga", "פלג המנחה לפי המגן אברהם"),
+        ("sunset", "שקיעת החמה"),
+        ("tzeit_hakochavim", "צאת הכוכבים לפי 72 דקות"),
+    ]
+    for key, label in spoken_order:
+        parts.append(f"{label}, בשעה {times[key]}.")
+    parts.append("הזמנים מחושבים לפי מגן אברהם, מעלות השחר 72 דקות לפני הנץ ועד צאת הכוכבים 72 דקות לאחר השקיעה.")
+    return {
+        "status": "ok",
+        "language": "he",
+        "location": LOCATION["name"],
+        "date": data["date"],
+        "date_hebrew": data["date_hebrew"],
+        "method": data["method_he"],
+        "text": " ".join(parts),
+        "times": times,
+        "source": data["source"],
+    }
+
+
+@app.get("/zmanim")
+async def get_zmanim(
+    dt: Optional[date] = Query(default=None, description="Optional date YYYY-MM-DD; defaults to today in Petah Tikva."),
+):
+    """Return Petah Tikva daily zmanim using Magen Avraham fixed 72 minutes."""
+    return await fetch_mga_zmanim(dt)
+
+
+@app.get("/zmanim/message")
+async def get_zmanim_message(
+    dt: Optional[date] = Query(default=None, description="Optional date YYYY-MM-DD."),
+):
+    """Return the Hebrew spoken text for today's MGA 72 zmanim."""
+    return await build_zmanim_message(dt)
+
+
+# ---------------------------
+# ZMANIM AUDIO JOB + CACHE
+# ---------------------------
+ZMANIM_AUDIO_CACHE_TTL_SECONDS = 24 * 60 * 60
+_zmanim_audio_lock = asyncio.Lock()
+_zmanim_audio_task: Optional[asyncio.Task] = None
+_zmanim_audio_task_key: Optional[str] = None
+_zmanim_audio_pcm: Optional[bytes] = None
+_zmanim_audio_source_pcm: Optional[bytes] = None
+_zmanim_audio_cache_key: Optional[str] = None
+_zmanim_audio_cache_at: Optional[datetime] = None
+_zmanim_audio_state: dict = {"status": "idle", "error": None}
+
+
+def _zmanim_audio_key(message: dict) -> str:
+    return hashlib.sha256(message["text"].encode("utf-8")).hexdigest()
+
+
+def _zmanim_audio_cache_is_fresh(key: str) -> bool:
+    if not _zmanim_audio_pcm or _zmanim_audio_cache_key != key or not _zmanim_audio_cache_at:
+        return False
+    age = (datetime.now(ZoneInfo(LOCATION["timezone"])) - _zmanim_audio_cache_at).total_seconds()
+    return age < ZMANIM_AUDIO_CACHE_TTL_SECONDS
+
+
+async def _run_zmanim_audio_job(message: dict, key: str) -> Optional[tuple[bytes, bytes]]:
+    global _zmanim_audio_pcm, _zmanim_audio_source_pcm
+    global _zmanim_audio_cache_key, _zmanim_audio_cache_at, _zmanim_audio_state
+    started = datetime.now(ZoneInfo(LOCATION["timezone"]))
+    try:
+        _zmanim_audio_state = {"status": "generating", "phase": "gemini_tts", "error": None}
+        source_pcm = await generate_gemini_pcm(message["text"])
+        _zmanim_audio_state = {"status": "generating", "phase": "pcm_conversion", "error": None}
+        esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
+        _zmanim_audio_source_pcm = source_pcm
+        _zmanim_audio_pcm = esp32_pcm
+        _zmanim_audio_cache_key = key
+        _zmanim_audio_cache_at = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        _zmanim_audio_state = {
+            "status": "ready",
+            "phase": "ready",
+            "error": None,
+            "duration_seconds": round(len(esp32_pcm) / 16000.0, 2),
+            "generated_at": _zmanim_audio_cache_at.isoformat(),
+            "generation_seconds": round((_zmanim_audio_cache_at - started).total_seconds(), 2),
+            "cache_ttl_hours": ZMANIM_AUDIO_CACHE_TTL_SECONDS / 3600,
+        }
+        return source_pcm, esp32_pcm
+    except HTTPException as exc:
+        _zmanim_audio_state = {"status": "error", "error": str(exc.detail)[:500]}
+        return None
+    except Exception as exc:
+        _zmanim_audio_state = {
+            "status": "error",
+            "error": f"Zmanim audio generation failed: {type(exc).__name__}: {str(exc)[:300]}",
+        }
+        return None
+
+
+async def _get_or_start_zmanim_audio(message: dict):
+    global _zmanim_audio_task, _zmanim_audio_task_key, _zmanim_audio_state
+    key = _zmanim_audio_key(message)
+    async with _zmanim_audio_lock:
+        if _zmanim_audio_cache_is_fresh(key):
+            _zmanim_audio_state = {**_zmanim_audio_state, "status": "ready", "error": None}
+            return (_zmanim_audio_source_pcm, _zmanim_audio_pcm), None, True
+        if (
+            _zmanim_audio_task is not None
+            and not _zmanim_audio_task.done()
+            and _zmanim_audio_task_key == key
+        ):
+            return None, _zmanim_audio_task, False
+        _zmanim_audio_task_key = key
+        _zmanim_audio_state = {"status": "generating", "phase": "starting", "error": None}
+        _zmanim_audio_task = asyncio.create_task(_run_zmanim_audio_job(message, key))
+        return None, _zmanim_audio_task, False
+
+
+@app.get("/zmanim/prepare")
+async def prepare_zmanim_audio():
+    """Start generating the Hebrew zmanim voice without holding HTTP open."""
+    message = await build_zmanim_message()
+    cached_audio, task, cached = await _get_or_start_zmanim_audio(message)
+    if cached:
+        return {"status": "ready", "cached": True, **_zmanim_audio_state}
+    return {
+        "status": "generating",
+        "cached": False,
+        "message": "Zmanim voice generation started. Poll /zmanim/status.",
+    }
+
+
+@app.get("/zmanim/status")
+async def zmanim_audio_status():
+    """Return the status of the most recent zmanim audio generation job."""
+    return dict(_zmanim_audio_state)
+
+
+async def get_or_generate_zmanim_pcm() -> tuple[dict, bytes, bytes]:
+    message = await build_zmanim_message()
+    cached_audio, task, cached = await _get_or_start_zmanim_audio(message)
+    if cached:
+        return message, cached_audio[0], cached_audio[1]
+    if task is None:
+        raise HTTPException(status_code=503, detail="Zmanim audio generation did not start.")
+    audio_pair = await task
+    if not audio_pair:
+        raise HTTPException(status_code=502, detail={"error": "Zmanim audio generation failed.", **_zmanim_audio_state})
+    return message, audio_pair[0], audio_pair[1]
+
+
+@app.get("/zmanim/tts", response_class=Response, responses={200: {"content": {"audio/wav": {}}, "description": "Hebrew MGA 72 zmanim WAV."}})
+async def get_zmanim_tts():
+    """Generate or reuse browser-playable Hebrew zmanim WAV."""
+    message, source_pcm, esp32_pcm = await get_or_generate_zmanim_pcm()
+    wav_data = pcm_to_wav(source_pcm)
+    headers = {
+        "Content-Disposition": 'inline; filename="petah_tikva_zmanim.wav"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "PCM signed 16-bit mono 24000Hz wrapped as WAV",
+    }
+    return Response(content=wav_data, media_type="audio/wav", headers=headers)
+
+
+@app.get("/zmanim/tts/esp32", response_class=Response, responses={200: {"content": {"application/octet-stream": {}}, "description": "Headerless 16kHz mono unsigned 8-bit PCM for ESP32 DAC."}})
+async def get_zmanim_tts_esp32():
+    """Return cached/generated MGA 72 zmanim voice as ESP32-compatible PCM."""
+    message, source_pcm, esp32_pcm = await get_or_generate_zmanim_pcm()
+    headers = {
+        "Content-Disposition": 'attachment; filename="petah_tikva_zmanim_16000_mono_u8.pcm"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "PCM unsigned 8-bit, mono, 16000 Hz, raw",
+        "X-Audio-Sample-Count": str(len(esp32_pcm)),
+        "X-Audio-Duration-Seconds": f"{len(esp32_pcm) / 16000.0:.3f}",
+    }
+    return Response(content=esp32_pcm, media_type="application/octet-stream", headers=headers)
+
+
+# ---------------------------
 # WEATHER AUDIO JOB + CACHE
 # ---------------------------
 # Gemini TTS can take longer than the ESP32 HTTP client's practical read
@@ -905,14 +1267,33 @@ async def _run_weather_audio_job(message: dict, key: str) -> Optional[tuple[byte
     global _weather_audio_cache_key, _weather_audio_cache_at, _weather_audio_state
     started = datetime.now(ZoneInfo(LOCATION["timezone"]))
     try:
+        _weather_audio_state = {
+            "status": "generating",
+            "phase": "gemini_tts",
+            "message": "Gemini is generating the Hebrew weather voice.",
+            "error": None,
+        }
         source_pcm = await generate_gemini_pcm(message["text"])
-        esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+
+        # The high-quality windowed-sinc resampler is CPU-intensive for a
+        # 50-60 second recording. Running it in a worker thread keeps the
+        # FastAPI/uvicorn event loop responsive to /weather/status polling.
+        _weather_audio_state = {
+            "status": "generating",
+            "phase": "pcm_conversion",
+            "message": "Converting Gemini audio to ESP32 DAC format.",
+            "error": None,
+        }
+        esp32_pcm = await asyncio.to_thread(
+            convert_pcm_24k_s16_to_16k_u8, source_pcm
+        )
         _weather_audio_source_pcm = source_pcm
         _weather_audio_pcm = esp32_pcm
         _weather_audio_cache_key = key
         _weather_audio_cache_at = datetime.now(ZoneInfo(LOCATION["timezone"]))
         _weather_audio_state = {
             "status": "ready",
+            "phase": "ready",
             "error": None,
             "duration_seconds": round(len(esp32_pcm) / 16000.0, 2),
             "generated_at": _weather_audio_cache_at.isoformat(),
