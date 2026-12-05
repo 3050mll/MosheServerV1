@@ -7,6 +7,7 @@ Do not put the key in this file or commit it to GitHub.
 """
 
 import asyncio
+import hashlib
 import io
 import math
 import os
@@ -25,7 +26,7 @@ app = FastAPI(
         "Shabbat information, Petah Tikva weather forecasts, Hebrew announcements, "
         "and Gemini TTS audio. Three-day weather forecasts are supplied by WeatherAPI.com."
     ),
-    version="0.8.0",
+    version="0.9.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -703,7 +704,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V10.3: Hebcal + WeatherAPI.com + 6-hour cache + Gemini TTS + ESP32 PCM",
+        "stage": "V10.5: Hebcal + WeatherAPI.com + async cached weather TTS + ESP32 PCM",
         "location": LOCATION["name"],
     }
 
@@ -869,21 +870,145 @@ async def get_weather_message():
     return await build_weather_message()
 
 
+# ---------------------------
+# WEATHER AUDIO JOB + CACHE
+# ---------------------------
+# Gemini TTS can take longer than the ESP32 HTTP client's practical read
+# timeout. The ESP32 therefore starts generation with /weather/prepare,
+# polls /weather/status, and downloads the already-generated PCM afterwards.
+# Browser endpoints continue to work and share the same in-memory audio cache.
+
+WEATHER_AUDIO_CACHE_TTL_SECONDS = 6 * 60 * 60
+_weather_audio_lock = asyncio.Lock()
+_weather_audio_task: Optional[asyncio.Task] = None
+_weather_audio_task_key: Optional[str] = None
+_weather_audio_pcm: Optional[bytes] = None
+_weather_audio_source_pcm: Optional[bytes] = None
+_weather_audio_cache_key: Optional[str] = None
+_weather_audio_cache_at: Optional[datetime] = None
+_weather_audio_state: dict = {"status": "idle", "error": None}
+
+
+def _weather_audio_key(message: dict) -> str:
+    return hashlib.sha256(message["text"].encode("utf-8")).hexdigest()
+
+
+def _weather_audio_cache_is_fresh(key: str) -> bool:
+    if not _weather_audio_pcm or _weather_audio_cache_key != key or not _weather_audio_cache_at:
+        return False
+    age = (datetime.now(ZoneInfo(LOCATION["timezone"])) - _weather_audio_cache_at).total_seconds()
+    return age < WEATHER_AUDIO_CACHE_TTL_SECONDS
+
+
+async def _run_weather_audio_job(message: dict, key: str) -> Optional[tuple[bytes, bytes]]:
+    global _weather_audio_pcm, _weather_audio_source_pcm
+    global _weather_audio_cache_key, _weather_audio_cache_at, _weather_audio_state
+    started = datetime.now(ZoneInfo(LOCATION["timezone"]))
+    try:
+        source_pcm = await generate_gemini_pcm(message["text"])
+        esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+        _weather_audio_source_pcm = source_pcm
+        _weather_audio_pcm = esp32_pcm
+        _weather_audio_cache_key = key
+        _weather_audio_cache_at = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        _weather_audio_state = {
+            "status": "ready",
+            "error": None,
+            "duration_seconds": round(len(esp32_pcm) / 16000.0, 2),
+            "generated_at": _weather_audio_cache_at.isoformat(),
+            "generation_seconds": round((_weather_audio_cache_at - started).total_seconds(), 2),
+            "cache_ttl_hours": WEATHER_AUDIO_CACHE_TTL_SECONDS / 3600,
+        }
+        return (source_pcm, esp32_pcm)
+    except HTTPException as exc:
+        _weather_audio_state = {
+            "status": "error",
+            "error": str(exc.detail)[:500],
+        }
+        return None
+    except Exception as exc:
+        _weather_audio_state = {
+            "status": "error",
+            "error": f"Weather audio generation failed: {type(exc).__name__}: {str(exc)[:300]}",
+        }
+        return None
+
+
+async def _get_or_start_weather_audio(message: dict):
+    global _weather_audio_task, _weather_audio_task_key, _weather_audio_state
+    key = _weather_audio_key(message)
+
+    async with _weather_audio_lock:
+        if _weather_audio_cache_is_fresh(key):
+            _weather_audio_state = {**_weather_audio_state, "status": "ready", "error": None}
+            return (_weather_audio_source_pcm, _weather_audio_pcm), None, True
+
+        if (
+            _weather_audio_task is not None
+            and not _weather_audio_task.done()
+            and _weather_audio_task_key == key
+        ):
+            return None, _weather_audio_task, False
+
+        _weather_audio_task_key = key
+        _weather_audio_state = {"status": "generating", "error": None}
+        _weather_audio_task = asyncio.create_task(_run_weather_audio_job(message, key))
+        return None, _weather_audio_task, False
+
+
+@app.get("/weather/prepare")
+async def prepare_weather_audio():
+    """Start Gemini weather-voice generation without holding the HTTP request open."""
+    message = await build_weather_message()
+    cached_audio, task, cached = await _get_or_start_weather_audio(message)
+    if cached:
+        return {"status": "ready", "cached": True, **_weather_audio_state}
+    return {
+        "status": "generating",
+        "cached": False,
+        "message": "Weather voice generation started. Poll /weather/status.",
+    }
+
+
+@app.get("/weather/status")
+async def weather_audio_status():
+    """Return the status of the most recent weather-voice generation job."""
+    return dict(_weather_audio_state)
+
+
+async def get_or_generate_weather_pcm() -> tuple[dict, bytes, bytes]:
+    """Wait for the current forecast voice and return source plus ESP32 PCM."""
+    message = await build_weather_message()
+    cached_audio, task, cached = await _get_or_start_weather_audio(message)
+    if cached:
+        return message, cached_audio[0], cached_audio[1]
+    if task is None:
+        raise HTTPException(status_code=503, detail="Weather audio generation did not start.")
+    audio_pair = await task
+    if not audio_pair:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Weather audio generation failed.", **_weather_audio_state},
+        )
+    return message, audio_pair[0], audio_pair[1]
+
+
 @app.get(
     "/weather/tts",
     response_class=Response,
     responses={200: {"content": {"audio/wav": {}}, "description": "Hebrew weather forecast WAV."}},
 )
 async def get_weather_tts():
-    """Generate a browser-playable Hebrew weather forecast WAV."""
-    message = await build_weather_message()
-    source_pcm = await generate_gemini_pcm(message["text"])
+    """Generate or reuse the cached browser-playable Hebrew weather forecast WAV."""
+    message, source_pcm, esp32_pcm = await get_or_generate_weather_pcm()
+    # Preserve the original higher-quality 24kHz signed 16-bit source for browser playback.
     wav_data = pcm_to_wav(source_pcm)
     headers = {
         "Content-Disposition": 'inline; filename="petah_tikva_weather.wav"',
         "Cache-Control": "no-store",
         "X-Audio-Model": GEMINI_MODEL,
         "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "PCM signed 16-bit mono 24000Hz wrapped as WAV",
     }
     return Response(content=wav_data, media_type="audio/wav", headers=headers)
 
@@ -899,10 +1024,8 @@ async def get_weather_tts():
     },
 )
 async def get_weather_tts_esp32():
-    """Generate the 3-day Hebrew weather forecast as ESP32-compatible raw PCM."""
-    message = await build_weather_message()
-    source_pcm = await generate_gemini_pcm(message["text"])
-    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+    """Return generated/cached 3-day Hebrew weather forecast as ESP32-compatible PCM."""
+    message, source_pcm, esp32_pcm = await get_or_generate_weather_pcm()
     headers = {
         "Content-Disposition": 'attachment; filename="petah_tikva_weather_16000_mono_u8.pcm"',
         "Cache-Control": "no-store",
