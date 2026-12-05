@@ -6,6 +6,7 @@ The API key must be stored in Render Environment as GEMINI_API_KEY.
 Do not put the key in this file or commit it to GitHub.
 """
 
+import asyncio
 import io
 import math
 import os
@@ -25,7 +26,7 @@ app = FastAPI(
         "and Gemini TTS audio. Shabbat data supplied by Hebcal.com; weather "
         "forecast data supplied by Open-Meteo."
     ),
-    version="0.6.0",
+    version="0.6.1",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -406,84 +407,163 @@ def hebrew_date_phrase(value: date) -> str:
     return f"{weekday}, {value.day} {month}"
 
 
+# Cache weather data for six hours so Swagger tests and multiple audio
+# endpoints reuse one upstream request. The cache is refreshed automatically
+# when the forecast day rolls over.
+WEATHER_CACHE_TTL_SECONDS = 6 * 60 * 60
+_weather_cache: Optional[dict] = None
+_weather_cache_at: Optional[datetime] = None
+_weather_cache_lock = asyncio.Lock()
+
+
 async def fetch_weather_forecast() -> dict:
-    """Fetch tomorrow and the following two days for Petah Tikva."""
-    today = datetime.now(ZoneInfo(LOCATION["timezone"])).date()
-    start_day = today + timedelta(days=1)
-    end_day = today + timedelta(days=3)
+    """Fetch tomorrow and the following two days, using a six-hour cache."""
+    global _weather_cache, _weather_cache_at
 
-    params = {
-        "latitude": LOCATION["latitude"],
-        "longitude": LOCATION["longitude"],
-        "daily": (
-            "temperature_2m_max,temperature_2m_min,weather_code,"
-            "precipitation_probability_max"
-        ),
-        "temperature_unit": "celsius",
-        "timezone": LOCATION["timezone"],
-        "start_date": start_day.isoformat(),
-        "end_date": end_day.isoformat(),
-    }
+    now = datetime.now(ZoneInfo(LOCATION["timezone"]))
+    today = now.date()
+    expected_first_day = (today + timedelta(days=1)).isoformat()
 
-    try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            response = await client.get(OPEN_METEO_URL, params=params)
-            response.raise_for_status()
-            payload = response.json()
-    except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Open-Meteo weather request timed out.") from exc
-    except httpx.HTTPStatusError as exc:
+    async with _weather_cache_lock:
+        cache_matches_current_days = bool(
+            _weather_cache
+            and _weather_cache.get("forecast")
+            and _weather_cache["forecast"][0].get("date") == expected_first_day
+        )
+
+        if cache_matches_current_days and _weather_cache_at is not None:
+            cache_age = (now - _weather_cache_at).total_seconds()
+            if cache_age < WEATHER_CACHE_TTL_SECONDS:
+                return {
+                    **_weather_cache,
+                    "cache": {
+                        "status": "fresh",
+                        "age_minutes": round(cache_age / 60, 1),
+                        "ttl_hours": WEATHER_CACHE_TTL_SECONDS / 3600,
+                    },
+                }
+
+        start_day = today + timedelta(days=1)
+        end_day = today + timedelta(days=3)
+        params = {
+            "latitude": LOCATION["latitude"],
+            "longitude": LOCATION["longitude"],
+            "daily": (
+                "temperature_2m_max,temperature_2m_min,weather_code,"
+                "precipitation_probability_max"
+            ),
+            "temperature_unit": "celsius",
+            "timezone": LOCATION["timezone"],
+            "start_date": start_day.isoformat(),
+            "end_date": end_day.isoformat(),
+        }
+
         try:
-            detail = exc.response.json()
-        except ValueError:
-            detail = exc.response.text[:500]
-        raise HTTPException(status_code=502, detail={"source": "Open-Meteo", "error": detail}) from exc
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail=f"Open-Meteo request failed: {exc}") from exc
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                response = await client.get(OPEN_METEO_URL, params=params)
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.TimeoutException as exc:
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "Open-Meteo timeout"},
+                }
+            raise HTTPException(status_code=504, detail="Open-Meteo weather request timed out.") from exc
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json()
+            except ValueError:
+                detail = exc.response.text[:500]
 
-    daily = payload.get("daily") or {}
-    dates = daily.get("time") or []
-    maxima = daily.get("temperature_2m_max") or []
-    minima = daily.get("temperature_2m_min") or []
-    codes = daily.get("weather_code") or []
-    rain_probs = daily.get("precipitation_probability_max") or []
+            # The upstream service returns 429 when its IP/application quota
+            # has been reached. Use 503 externally to signal temporary outage.
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {
+                        "status": "stale_fallback",
+                        "reason": "Open-Meteo request failed; returning last successful forecast",
+                        "upstream_status": exc.response.status_code,
+                    },
+                }
 
-    if not all(len(values) >= 3 for values in (dates, maxima, minima, codes)):
-        raise HTTPException(status_code=502, detail="Open-Meteo returned incomplete 3-day forecast data.")
+            status_code = 503 if exc.response.status_code == 429 else 502
+            raise HTTPException(
+                status_code=status_code,
+                detail={
+                    "source": "Open-Meteo",
+                    "upstream_status": exc.response.status_code,
+                    "error": detail,
+                    "hint": "The weather provider may be temporarily rate-limited. Try again later.",
+                },
+            ) from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "Open-Meteo connection error"},
+                }
+            raise HTTPException(status_code=502, detail=f"Open-Meteo request failed: {exc}") from exc
 
-    forecast_days = []
-    for index in range(3):
-        try:
-            forecast_date = date.fromisoformat(dates[index])
-            code = int(codes[index])
-            maximum = int(round(float(maxima[index])))
-            minimum = int(round(float(minima[index])))
-            rain_probability = (
-                int(round(float(rain_probs[index])))
-                if index < len(rain_probs) and rain_probs[index] is not None
-                else None
-            )
-        except (TypeError, ValueError, IndexError) as exc:
-            raise HTTPException(status_code=502, detail="Open-Meteo returned invalid daily forecast values.") from exc
+        daily = payload.get("daily") or {}
+        dates = daily.get("time") or []
+        maxima = daily.get("temperature_2m_max") or []
+        minima = daily.get("temperature_2m_min") or []
+        codes = daily.get("weather_code") or []
+        rain_probs = daily.get("precipitation_probability_max") or []
 
-        forecast_days.append({
-            "date": forecast_date.isoformat(),
-            "date_hebrew": hebrew_date_phrase(forecast_date),
-            "temperature_min_c": minimum,
-            "temperature_max_c": maximum,
-            "weather_code": code,
-            "description_he": WMO_HEBREW.get(code, "תנאי מזג אוויר משתנים"),
-            "precipitation_probability_max_percent": rain_probability,
-        })
+        if not all(len(values) >= 3 for values in (dates, maxima, minima, codes)):
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "Incomplete upstream forecast"},
+                }
+            raise HTTPException(status_code=502, detail="Open-Meteo returned incomplete 3-day forecast data.")
 
-    return {
-        "status": "ok",
-        "location": LOCATION["name"],
-        "timezone": LOCATION["timezone"],
-        "forecast": forecast_days,
-        "source": "Open-Meteo (https://open-meteo.com/)",
-        "attribution": "Weather forecast data provided by Open-Meteo",
-    }
+        forecast_days = []
+        for index in range(3):
+            try:
+                forecast_date = date.fromisoformat(dates[index])
+                code = int(codes[index])
+                maximum = int(round(float(maxima[index])))
+                minimum = int(round(float(minima[index])))
+                rain_probability = (
+                    int(round(float(rain_probs[index])))
+                    if index < len(rain_probs) and rain_probs[index] is not None
+                    else None
+                )
+            except (TypeError, ValueError, IndexError) as exc:
+                raise HTTPException(status_code=502, detail="Open-Meteo returned invalid daily forecast values.") from exc
+
+            forecast_days.append({
+                "date": forecast_date.isoformat(),
+                "date_hebrew": hebrew_date_phrase(forecast_date),
+                "temperature_min_c": minimum,
+                "temperature_max_c": maximum,
+                "weather_code": code,
+                "description_he": WMO_HEBREW.get(code, "תנאי מזג אוויר משתנים"),
+                "precipitation_probability_max_percent": rain_probability,
+            })
+
+        _weather_cache = {
+            "status": "ok",
+            "location": LOCATION["name"],
+            "timezone": LOCATION["timezone"],
+            "forecast": forecast_days,
+            "source": "Open-Meteo (https://open-meteo.com/)",
+            "attribution": "Weather forecast data provided by Open-Meteo",
+        }
+        _weather_cache_at = now
+
+        return {
+            **_weather_cache,
+            "cache": {
+                "status": "updated",
+                "age_minutes": 0,
+                "ttl_hours": WEATHER_CACHE_TTL_SECONDS / 3600,
+            },
+        }
 
 
 async def build_weather_message() -> dict:
@@ -527,7 +607,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "Hebcal + Open-Meteo + Gemini TTS + ESP32-compatible PCM",
+        "stage": "V10.1: Hebcal + Open-Meteo (6-hour cache) + Gemini TTS + ESP32-compatible PCM",
         "location": LOCATION["name"],
     }
 
