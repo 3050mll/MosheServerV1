@@ -10,8 +10,9 @@ import io
 import math
 import os
 import wave
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -20,13 +21,15 @@ from fastapi.responses import Response
 app = FastAPI(
     title="Shabbat Voice Server",
     description=(
-        "Shabbat information, Hebrew announcement text, and Gemini 2.5 TTS "
-        "audio for Petah Tikva. Shabbat data supplied by Hebcal.com (CC BY 4.0)."
+        "Shabbat information, Petah Tikva weather forecasts, Hebrew announcements, "
+        "and Gemini TTS audio. Shabbat data supplied by Hebcal.com; weather "
+        "forecast data supplied by Open-Meteo."
     ),
-    version="0.5.1",
+    version="0.6.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 GEMINI_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
@@ -351,6 +354,164 @@ def convert_pcm_24k_s16_to_16k_u8(pcm_24k_s16le: bytes) -> bytes:
     return bytes(output)
 
 
+
+# ---------------------------
+# WEATHER FORECAST (OPEN-METEO)
+# ---------------------------
+
+HEBREW_WEEKDAYS = [
+    "יום שני", "יום שלישי", "יום רביעי", "יום חמישי",
+    "יום שישי", "יום שבת", "יום ראשון",
+]
+HEBREW_MONTHS = [
+    "בינואר", "בפברואר", "במרץ", "באפריל", "במאי", "ביוני",
+    "ביולי", "באוגוסט", "בספטמבר", "באוקטובר", "בנובמבר", "בדצמבר",
+]
+
+WMO_HEBREW = {
+    0: "בהיר",
+    1: "מעונן מעט",
+    2: "מעונן חלקית",
+    3: "מעונן",
+    45: "ערפל",
+    48: "ערפל כבד",
+    51: "טפטוף קל",
+    53: "טפטוף",
+    55: "טפטוף חזק",
+    56: "טפטוף קופא קל",
+    57: "טפטוף קופא",
+    61: "גשם קל",
+    63: "גשם מתון",
+    65: "גשם חזק",
+    66: "גשם קופא קל",
+    67: "גשם קופא",
+    71: "שלג קל",
+    73: "שלג מתון",
+    75: "שלג כבד",
+    77: "גרגרי שלג",
+    80: "ממטרים קלים",
+    81: "ממטרים מתונים",
+    82: "ממטרים חזקים",
+    85: "ממטרי שלג קלים",
+    86: "ממטרי שלג חזקים",
+    95: "סופת רעמים",
+    96: "סופת רעמים עם ברד קל",
+    99: "סופת רעמים עם ברד",
+}
+
+
+def hebrew_date_phrase(value: date) -> str:
+    weekday = HEBREW_WEEKDAYS[value.weekday()]
+    month = HEBREW_MONTHS[value.month - 1]
+    return f"{weekday}, {value.day} {month}"
+
+
+async def fetch_weather_forecast() -> dict:
+    """Fetch tomorrow and the following two days for Petah Tikva."""
+    today = datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+    start_day = today + timedelta(days=1)
+    end_day = today + timedelta(days=3)
+
+    params = {
+        "latitude": LOCATION["latitude"],
+        "longitude": LOCATION["longitude"],
+        "daily": (
+            "temperature_2m_max,temperature_2m_min,weather_code,"
+            "precipitation_probability_max"
+        ),
+        "temperature_unit": "celsius",
+        "timezone": LOCATION["timezone"],
+        "start_date": start_day.isoformat(),
+        "end_date": end_day.isoformat(),
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            response = await client.get(OPEN_METEO_URL, params=params)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Open-Meteo weather request timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = exc.response.json()
+        except ValueError:
+            detail = exc.response.text[:500]
+        raise HTTPException(status_code=502, detail={"source": "Open-Meteo", "error": detail}) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Open-Meteo request failed: {exc}") from exc
+
+    daily = payload.get("daily") or {}
+    dates = daily.get("time") or []
+    maxima = daily.get("temperature_2m_max") or []
+    minima = daily.get("temperature_2m_min") or []
+    codes = daily.get("weather_code") or []
+    rain_probs = daily.get("precipitation_probability_max") or []
+
+    if not all(len(values) >= 3 for values in (dates, maxima, minima, codes)):
+        raise HTTPException(status_code=502, detail="Open-Meteo returned incomplete 3-day forecast data.")
+
+    forecast_days = []
+    for index in range(3):
+        try:
+            forecast_date = date.fromisoformat(dates[index])
+            code = int(codes[index])
+            maximum = int(round(float(maxima[index])))
+            minimum = int(round(float(minima[index])))
+            rain_probability = (
+                int(round(float(rain_probs[index])))
+                if index < len(rain_probs) and rain_probs[index] is not None
+                else None
+            )
+        except (TypeError, ValueError, IndexError) as exc:
+            raise HTTPException(status_code=502, detail="Open-Meteo returned invalid daily forecast values.") from exc
+
+        forecast_days.append({
+            "date": forecast_date.isoformat(),
+            "date_hebrew": hebrew_date_phrase(forecast_date),
+            "temperature_min_c": minimum,
+            "temperature_max_c": maximum,
+            "weather_code": code,
+            "description_he": WMO_HEBREW.get(code, "תנאי מזג אוויר משתנים"),
+            "precipitation_probability_max_percent": rain_probability,
+        })
+
+    return {
+        "status": "ok",
+        "location": LOCATION["name"],
+        "timezone": LOCATION["timezone"],
+        "forecast": forecast_days,
+        "source": "Open-Meteo (https://open-meteo.com/)",
+        "attribution": "Weather forecast data provided by Open-Meteo",
+    }
+
+
+async def build_weather_message() -> dict:
+    forecast = await fetch_weather_forecast()
+    parts = ["תחזית מזג האוויר בפתח תקווה לשלושת הימים הבאים."]
+
+    for day in forecast["forecast"]:
+        parts.append(
+            f"{day['date_hebrew']}: {day['description_he']}. "
+            f"הטמפרטורה המינימלית תהיה {day['temperature_min_c']} מעלות, "
+            f"והמקסימלית {day['temperature_max_c']} מעלות."
+        )
+        rain_probability = day.get("precipitation_probability_max_percent")
+        if rain_probability is not None and rain_probability >= 20:
+            parts.append(f"סיכוי למשקעים עד {rain_probability} אחוזים.")
+
+    parts.append("נתוני התחזית באדיבות Open-Meteo.")
+    parts.append("זוהי תחזית שעשויה להתעדכן. יום נעים!")
+    return {
+        "status": "ok",
+        "language": "he",
+        "location": LOCATION["name"],
+        "text": " ".join(parts),
+        "forecast": forecast["forecast"],
+        "source": forecast["source"],
+    }
+
+
 def pcm_to_wav(pcm: bytes) -> bytes:
     """Wrap raw mono 24kHz signed 16-bit PCM in a standard WAV container."""
     output = io.BytesIO()
@@ -366,7 +527,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "Hebcal + Gemini 2.5 TTS + ESP32-compatible PCM",
+        "stage": "Hebcal + Open-Meteo + Gemini TTS + ESP32-compatible PCM",
         "location": LOCATION["name"],
     }
 
@@ -519,3 +680,61 @@ async def get_tts_pcm(
         "X-Audio-Format": "PCM 24000Hz mono 16-bit; no WAV header",
     }
     return Response(content=pcm, media_type="application/octet-stream", headers=headers)
+
+@app.get("/weather")
+async def get_weather():
+    """Return the next three days of Petah Tikva weather as JSON."""
+    return await fetch_weather_forecast()
+
+
+@app.get("/weather/message")
+async def get_weather_message():
+    """Return the Hebrew text that will be spoken for the 3-day forecast."""
+    return await build_weather_message()
+
+
+@app.get(
+    "/weather/tts",
+    response_class=Response,
+    responses={200: {"content": {"audio/wav": {}}, "description": "Hebrew weather forecast WAV."}},
+)
+async def get_weather_tts():
+    """Generate a browser-playable Hebrew weather forecast WAV."""
+    message = await build_weather_message()
+    source_pcm = await generate_gemini_pcm(message["text"])
+    wav_data = pcm_to_wav(source_pcm)
+    headers = {
+        "Content-Disposition": 'inline; filename="petah_tikva_weather.wav"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+    }
+    return Response(content=wav_data, media_type="audio/wav", headers=headers)
+
+
+@app.get(
+    "/weather/tts/esp32",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {"application/octet-stream": {}},
+            "description": "Headerless 16kHz mono unsigned 8-bit PCM for ESP32 DAC.",
+        }
+    },
+)
+async def get_weather_tts_esp32():
+    """Generate the 3-day Hebrew weather forecast as ESP32-compatible raw PCM."""
+    message = await build_weather_message()
+    source_pcm = await generate_gemini_pcm(message["text"])
+    esp32_pcm = convert_pcm_24k_s16_to_16k_u8(source_pcm)
+    headers = {
+        "Content-Disposition": 'attachment; filename="petah_tikva_weather_16000_mono_u8.pcm"',
+        "Cache-Control": "no-store",
+        "X-Audio-Model": GEMINI_MODEL,
+        "X-Audio-Voice": GEMINI_VOICE,
+        "X-Audio-Format": "PCM unsigned 8-bit, mono, 16000 Hz, raw",
+        "X-Audio-Sample-Count": str(len(esp32_pcm)),
+        "X-Audio-Duration-Seconds": f"{len(esp32_pcm) / 16000.0:.3f}",
+    }
+    return Response(content=esp32_pcm, media_type="application/octet-stream", headers=headers)
+
