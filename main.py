@@ -23,14 +23,13 @@ app = FastAPI(
     title="Shabbat Voice Server",
     description=(
         "Shabbat information, Petah Tikva weather forecasts, Hebrew announcements, "
-        "and Gemini TTS audio. Shabbat data supplied by Hebcal.com; weather "
-        "forecast data supplied by Open-Meteo."
+        "and Gemini TTS audio. Three-day weather forecasts are supplied by WeatherAPI.com."
     ),
-    version="0.6.1",
+    version="0.8.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
-OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+WEATHERAPI_URL = "https://api.weatherapi.com/v1/forecast.json"
 GEMINI_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
@@ -357,7 +356,7 @@ def convert_pcm_24k_s16_to_16k_u8(pcm_24k_s16le: bytes) -> bytes:
 
 
 # ---------------------------
-# WEATHER FORECAST (OPEN-METEO)
+# WEATHER FORECAST (WEATHERAPI.COM)
 # ---------------------------
 
 HEBREW_WEEKDAYS = [
@@ -369,35 +368,69 @@ HEBREW_MONTHS = [
     "ביולי", "באוגוסט", "בספטמבר", "באוקטובר", "בנובמבר", "בדצמבר",
 ]
 
-WMO_HEBREW = {
-    0: "בהיר",
-    1: "מעונן מעט",
-    2: "מעונן חלקית",
-    3: "מעונן",
-    45: "ערפל",
-    48: "ערפל כבד",
-    51: "טפטוף קל",
-    53: "טפטוף",
-    55: "טפטוף חזק",
-    56: "טפטוף קופא קל",
-    57: "טפטוף קופא",
-    61: "גשם קל",
-    63: "גשם מתון",
-    65: "גשם חזק",
-    66: "גשם קופא קל",
-    67: "גשם קופא",
-    71: "שלג קל",
-    73: "שלג מתון",
-    75: "שלג כבד",
-    77: "גרגרי שלג",
-    80: "ממטרים קלים",
-    81: "ממטרים מתונים",
-    82: "ממטרים חזקים",
-    85: "ממטרי שלג קלים",
-    86: "ממטרי שלג חזקים",
-    95: "סופת רעמים",
-    96: "סופת רעמים עם ברד קל",
-    99: "סופת רעמים עם ברד",
+# WeatherAPI does not currently list Hebrew among its supported lang codes.
+# Translate the stable numeric condition codes locally instead.
+WEATHERAPI_HEBREW = {
+    1000: "בהיר",
+    1003: "מעונן חלקית",
+    1006: "מעונן",
+    1009: "מעונן מאוד",
+    1012: "אובך",
+    1015: "אובך אבק",
+    1018: "אבק נושב",
+    1021: "סופת אבק",
+    1024: "סופת חול",
+    1027: "סופת חול חזקה",
+    1030: "ערפיח קל",
+    1033: "עשן",
+    1036: "אובך ועשן",
+    1039: "ערפיח",
+    1042: "ערפיח כבד",
+    1045: "אבק סהרה",
+    1048: "אבק באוויר",
+    1063: "ייתכן גשם מקומי",
+    1066: "ייתכן שלג מקומי",
+    1069: "ייתכן גשם מעורב בשלג",
+    1072: "ייתכן טפטוף קופא",
+    1087: "ייתכנו סופות רעמים",
+    1114: "שלג נושב",
+    1117: "סופת שלגים",
+    1135: "ערפל",
+    1147: "ערפל קופא",
+    1150: "טפטוף מקומי קל",
+    1153: "טפטוף קל",
+    1168: "טפטוף קופא",
+    1171: "טפטוף קופא חזק",
+    1180: "גשם מקומי קל",
+    1183: "גשם קל",
+    1186: "גשם מתון לפרקים",
+    1189: "גשם מתון",
+    1192: "גשם חזק לפרקים",
+    1195: "גשם חזק",
+    1198: "גשם קופא קל",
+    1201: "גשם קופא מתון עד חזק",
+    1204: "גשם מעורב בשלג קל",
+    1207: "גשם מעורב בשלג מתון עד חזק",
+    1210: "שלג מקומי קל",
+    1213: "שלג קל",
+    1216: "שלג מקומי מתון",
+    1219: "שלג מתון",
+    1222: "שלג מקומי כבד",
+    1225: "שלג כבד",
+    1237: "ברד קטן",
+    1240: "ממטרי גשם קלים",
+    1243: "ממטרי גשם מתונים עד חזקים",
+    1246: "ממטרי גשם עזים",
+    1249: "ממטרי גשם מעורבים בשלג קלים",
+    1252: "ממטרי גשם מעורבים בשלג מתונים עד חזקים",
+    1255: "ממטרי שלג קלים",
+    1258: "ממטרי שלג מתונים עד חזקים",
+    1261: "ממטרי ברד קלים",
+    1264: "ממטרי ברד מתונים עד חזקים",
+    1273: "גשם מקומי קל עם רעמים",
+    1276: "גשם מתון עד חזק עם רעמים",
+    1279: "שלג מקומי קל עם רעמים",
+    1282: "שלג מתון עד כבד עם רעמים",
 }
 
 
@@ -407,28 +440,44 @@ def hebrew_date_phrase(value: date) -> str:
     return f"{weekday}, {value.day} {month}"
 
 
-# Cache weather data for six hours so Swagger tests and multiple audio
-# endpoints reuse one upstream request. The cache is refreshed automatically
-# when the forecast day rolls over.
+# Cache the next three days for six hours. All four weather endpoints reuse it,
+# preventing repeated API calls from Swagger and audio generation.
 WEATHER_CACHE_TTL_SECONDS = 6 * 60 * 60
 _weather_cache: Optional[dict] = None
 _weather_cache_at: Optional[datetime] = None
 _weather_cache_lock = asyncio.Lock()
 
 
+def _weatherapi_error_payload(response: httpx.Response) -> dict:
+    """Extract a safe provider error without ever echoing the API key or URL."""
+    try:
+        payload = response.json()
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err, dict):
+            return {
+                "code": err.get("code"),
+                "message": err.get("message", "Weather provider error"),
+            }
+    except ValueError:
+        pass
+    return {"message": f"WeatherAPI returned HTTP {response.status_code}."}
+
+
 async def fetch_weather_forecast() -> dict:
-    """Fetch tomorrow and the following two days, using a six-hour cache."""
+    """Fetch tomorrow and the following two days from WeatherAPI with a 6-hour cache."""
     global _weather_cache, _weather_cache_at
 
     now = datetime.now(ZoneInfo(LOCATION["timezone"]))
     today = now.date()
-    expected_first_day = (today + timedelta(days=1)).isoformat()
+    tomorrow = today + timedelta(days=1)
+    expected_first_day = tomorrow.isoformat()
 
     async with _weather_cache_lock:
         cache_matches_current_days = bool(
             _weather_cache
             and _weather_cache.get("forecast")
             and _weather_cache["forecast"][0].get("date") == expected_first_day
+            and len(_weather_cache["forecast"]) == 3
         )
 
         if cache_matches_current_days and _weather_cache_at is not None:
@@ -443,106 +492,134 @@ async def fetch_weather_forecast() -> dict:
                     },
                 }
 
-        start_day = today + timedelta(days=1)
-        end_day = today + timedelta(days=3)
+        api_key = os.getenv("WEATHERAPI_KEY", "").strip()
+        if not api_key:
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "WEATHERAPI_KEY is not configured"},
+                }
+            raise HTTPException(
+                status_code=503,
+                detail="WEATHERAPI_KEY is missing in Render Environment.",
+            )
+
         params = {
-            "latitude": LOCATION["latitude"],
-            "longitude": LOCATION["longitude"],
-            "daily": (
-                "temperature_2m_max,temperature_2m_min,weather_code,"
-                "precipitation_probability_max"
-            ),
-            "temperature_unit": "celsius",
-            "timezone": LOCATION["timezone"],
-            "start_date": start_day.isoformat(),
-            "end_date": end_day.isoformat(),
+            "key": api_key,
+            "q": f"{LOCATION['latitude']},{LOCATION['longitude']}",
+            "days": 3,
+            "dt": expected_first_day,
+            "aqi": "no",
+            "alerts": "no",
         }
 
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                response = await client.get(OPEN_METEO_URL, params=params)
-                response.raise_for_status()
-                payload = response.json()
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.get(WEATHERAPI_URL, params=params)
+
+            if response.is_error:
+                provider_error = _weatherapi_error_payload(response)
+                provider_code = provider_error.get("code")
+
+                if cache_matches_current_days:
+                    return {
+                        **_weather_cache,
+                        "cache": {
+                            "status": "stale_fallback",
+                            "reason": "WeatherAPI request failed; returning last successful forecast",
+                            "upstream_status": response.status_code,
+                            "provider_error_code": provider_code,
+                        },
+                    }
+
+                if provider_code == 2007:
+                    status_code = 503
+                    hint = "WeatherAPI monthly call allowance has been reached."
+                elif provider_code in (2006, 2008):
+                    status_code = 503
+                    hint = "Check the WEATHERAPI_KEY in Render Environment."
+                elif provider_code == 2009:
+                    status_code = 503
+                    hint = "The selected WeatherAPI plan does not include this forecast request."
+                else:
+                    status_code = 502
+                    hint = "Check the WeatherAPI request and account status."
+
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={
+                        "source": "WeatherAPI.com",
+                        "upstream_status": response.status_code,
+                        "provider_error": provider_error,
+                        "hint": hint,
+                    },
+                )
+
+            payload = response.json()
+
         except httpx.TimeoutException as exc:
             if cache_matches_current_days:
                 return {
                     **_weather_cache,
-                    "cache": {"status": "stale_fallback", "reason": "Open-Meteo timeout"},
+                    "cache": {"status": "stale_fallback", "reason": "WeatherAPI timeout"},
                 }
-            raise HTTPException(status_code=504, detail="Open-Meteo weather request timed out.") from exc
-        except httpx.HTTPStatusError as exc:
-            try:
-                detail = exc.response.json()
-            except ValueError:
-                detail = exc.response.text[:500]
-
-            # The upstream service returns 429 when its IP/application quota
-            # has been reached. Use 503 externally to signal temporary outage.
+            raise HTTPException(status_code=504, detail="WeatherAPI request timed out.") from exc
+        except httpx.HTTPError as exc:
             if cache_matches_current_days:
                 return {
                     **_weather_cache,
-                    "cache": {
-                        "status": "stale_fallback",
-                        "reason": "Open-Meteo request failed; returning last successful forecast",
-                        "upstream_status": exc.response.status_code,
-                    },
+                    "cache": {"status": "stale_fallback", "reason": "WeatherAPI connection error"},
                 }
+            raise HTTPException(status_code=502, detail="Could not connect to WeatherAPI.") from exc
+        except ValueError as exc:
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "Invalid JSON from WeatherAPI"},
+                }
+            raise HTTPException(status_code=502, detail="WeatherAPI returned invalid JSON.") from exc
 
-            status_code = 503 if exc.response.status_code == 429 else 502
+        forecast_root = payload.get("forecast") or {}
+        forecast_items = forecast_root.get("forecastday") or []
+
+        # We request dt=tomorrow and days=3, so the result should contain
+        # exactly the three days the user asked to hear about.
+        if len(forecast_items) < 3:
+            if cache_matches_current_days:
+                return {
+                    **_weather_cache,
+                    "cache": {"status": "stale_fallback", "reason": "WeatherAPI returned fewer than 3 forecast days"},
+                }
             raise HTTPException(
-                status_code=status_code,
-                detail={
-                    "source": "Open-Meteo",
-                    "upstream_status": exc.response.status_code,
-                    "error": detail,
-                    "hint": "The weather provider may be temporarily rate-limited. Try again later.",
-                },
-            ) from exc
-        except (httpx.HTTPError, ValueError) as exc:
-            if cache_matches_current_days:
-                return {
-                    **_weather_cache,
-                    "cache": {"status": "stale_fallback", "reason": "Open-Meteo connection error"},
-                }
-            raise HTTPException(status_code=502, detail=f"Open-Meteo request failed: {exc}") from exc
-
-        daily = payload.get("daily") or {}
-        dates = daily.get("time") or []
-        maxima = daily.get("temperature_2m_max") or []
-        minima = daily.get("temperature_2m_min") or []
-        codes = daily.get("weather_code") or []
-        rain_probs = daily.get("precipitation_probability_max") or []
-
-        if not all(len(values) >= 3 for values in (dates, maxima, minima, codes)):
-            if cache_matches_current_days:
-                return {
-                    **_weather_cache,
-                    "cache": {"status": "stale_fallback", "reason": "Incomplete upstream forecast"},
-                }
-            raise HTTPException(status_code=502, detail="Open-Meteo returned incomplete 3-day forecast data.")
+                status_code=502,
+                detail=(
+                    "WeatherAPI returned fewer than three days. "
+                    "Check that the plan supports a three-day forecast starting tomorrow."
+                ),
+            )
 
         forecast_days = []
-        for index in range(3):
+        for item in forecast_items[:3]:
             try:
-                forecast_date = date.fromisoformat(dates[index])
-                code = int(codes[index])
-                maximum = int(round(float(maxima[index])))
-                minimum = int(round(float(minima[index])))
-                rain_probability = (
-                    int(round(float(rain_probs[index])))
-                    if index < len(rain_probs) and rain_probs[index] is not None
-                    else None
-                )
-            except (TypeError, ValueError, IndexError) as exc:
-                raise HTTPException(status_code=502, detail="Open-Meteo returned invalid daily forecast values.") from exc
+                forecast_date = date.fromisoformat(item["date"])
+                day_data = item["day"]
+                minimum = int(round(float(day_data["mintemp_c"])))
+                maximum = int(round(float(day_data["maxtemp_c"])))
+                condition = day_data.get("condition") or {}
+                condition_code = int(condition.get("code", -1))
+                rain_probability = day_data.get("daily_chance_of_rain")
+                rain_probability = int(rain_probability) if rain_probability is not None else None
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=502, detail="WeatherAPI returned incomplete forecast fields.") from exc
 
             forecast_days.append({
                 "date": forecast_date.isoformat(),
                 "date_hebrew": hebrew_date_phrase(forecast_date),
                 "temperature_min_c": minimum,
                 "temperature_max_c": maximum,
-                "weather_code": code,
-                "description_he": WMO_HEBREW.get(code, "תנאי מזג אוויר משתנים"),
+                "weather_condition_code": condition_code,
+                "description_he": WEATHERAPI_HEBREW.get(condition_code, "תנאי מזג אוויר משתנים"),
+                "description_original": condition.get("text"),
                 "precipitation_probability_max_percent": rain_probability,
             })
 
@@ -551,8 +628,8 @@ async def fetch_weather_forecast() -> dict:
             "location": LOCATION["name"],
             "timezone": LOCATION["timezone"],
             "forecast": forecast_days,
-            "source": "Open-Meteo (https://open-meteo.com/)",
-            "attribution": "Weather forecast data provided by Open-Meteo",
+            "source": "WeatherAPI.com",
+            "attribution": "Weather forecast data provided by WeatherAPI.com",
         }
         _weather_cache_at = now
 
@@ -578,9 +655,9 @@ async def build_weather_message() -> dict:
         )
         rain_probability = day.get("precipitation_probability_max_percent")
         if rain_probability is not None and rain_probability >= 20:
-            parts.append(f"סיכוי למשקעים עד {rain_probability} אחוזים.")
+            parts.append(f"סיכוי לגשם עד {rain_probability} אחוזים.")
 
-    parts.append("נתוני התחזית באדיבות Open-Meteo.")
+    parts.append("נתוני התחזית באדיבות WeatherAPI.com.")
     parts.append("זוהי תחזית שעשויה להתעדכן. יום נעים!")
     return {
         "status": "ok",
@@ -607,7 +684,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V10.1: Hebcal + Open-Meteo (6-hour cache) + Gemini TTS + ESP32-compatible PCM",
+        "stage": "V10.3: Hebcal + WeatherAPI.com + 6-hour cache + Gemini TTS + ESP32 PCM",
         "location": LOCATION["name"],
     }
 
