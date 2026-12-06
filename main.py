@@ -1,5 +1,5 @@
 """
-Shabbat Voice Server - V10.7 (non-blocking PCM conversion)
+Shabbat Voice Server - V12.0 (Google Calendar read-only + Shabbat + Weather + Zmanim)
 Hebcal -> Hebrew announcement -> Gemini 2.5 Flash Preview TTS.
 
 The API key must be stored in Render Environment as GEMINI_API_KEY.
@@ -8,25 +8,32 @@ Do not put the key in this file or commit it to GitHub.
 
 import asyncio
 import hashlib
+import hmac
+import html as html_lib
 import io
 import math
 import os
+import re
+import secrets
+import time
 import wave
+from urllib.parse import urlencode
 from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 app = FastAPI(
     title="Shabbat Voice Server",
     description=(
         "Shabbat information, Petah Tikva weather forecasts, Magen Avraham 72-minute zmanim, "
-        "Hebrew announcements, and Gemini TTS audio. Weather forecasts are supplied by WeatherAPI.com; zmanim by Hebcal."
+        "read-only Google Calendar event readings, Hebrew announcements, and Gemini TTS audio. "
+        "Weather forecasts are supplied by WeatherAPI.com; zmanim and candle-lighting times by Hebcal."
     ),
-    version="1.0.0",
+    version="12.0.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -705,7 +712,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V11.0: Shabbat + WeatherAPI + MGA 72 zmanim + async Gemini TTS + ESP32 PCM",
+        "stage": "V12.0: Shabbat + Weather + MGA 72 zmanim + Google Calendar voice + Gemini TTS",
         "location": LOCATION["name"],
     }
 
@@ -1418,3 +1425,584 @@ async def get_weather_tts_esp32():
     }
     return Response(content=esp32_pcm, media_type="application/octet-stream", headers=headers)
 
+
+
+# ---------------------------
+# GOOGLE CALENDAR - READ-ONLY INTEGRATION (V12.0)
+# ---------------------------
+# Only the primary calendar is read. Event titles and descriptions are spoken.
+# Google OAuth refresh token and client secret must live in Render Environment.
+
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
+GOOGLE_DEFAULT_REDIRECT_URI = "https://shabbat-voice-server.onrender.com/google/oauth2callback"
+GOOGLE_CALENDAR_AUDIO_TTL_SECONDS = 10 * 60
+CALENDAR_ACCESS_TOKEN_ENV = "CALENDAR_ACCESS_TOKEN"
+
+_google_used_oauth_states: set[str] = set()
+
+
+def _google_oauth_config() -> dict:
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", GOOGLE_DEFAULT_REDIRECT_URI).strip()
+    state_secret = os.getenv("GOOGLE_OAUTH_STATE_SECRET", "").strip() or client_secret
+    missing = []
+    if not client_id:
+        missing.append("GOOGLE_CLIENT_ID")
+    if not client_secret:
+        missing.append("GOOGLE_CLIENT_SECRET")
+    if not redirect_uri:
+        missing.append("GOOGLE_REDIRECT_URI")
+    if not state_secret:
+        missing.append("GOOGLE_OAUTH_STATE_SECRET (or GOOGLE_CLIENT_SECRET)")
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "Google Calendar OAuth is not configured.",
+                "missing_environment_variables": missing,
+            },
+        )
+    return {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "state_secret": state_secret,
+    }
+
+
+def _make_google_oauth_state(state_secret: str) -> str:
+    payload = f"{int(time.time())}.{secrets.token_urlsafe(24)}"
+    signature = hmac.new(state_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def _verify_google_oauth_state(state: str, state_secret: str) -> bool:
+    try:
+        timestamp_text, nonce, supplied_signature = state.split(".", 2)
+        timestamp = int(timestamp_text)
+    except (ValueError, AttributeError):
+        return False
+    payload = f"{timestamp_text}.{nonce}"
+    expected_signature = hmac.new(
+        state_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(supplied_signature, expected_signature):
+        return False
+    if abs(int(time.time()) - timestamp) > 10 * 60:
+        return False
+    if state in _google_used_oauth_states:
+        return False
+    _google_used_oauth_states.add(state)
+    if len(_google_used_oauth_states) > 1000:
+        _google_used_oauth_states.clear()
+        _google_used_oauth_states.add(state)
+    return True
+
+
+def _oauth_result_page(title: str, message: str, refresh_token: Optional[str] = None) -> HTMLResponse:
+    safe_title = html_lib.escape(title)
+    safe_message = html_lib.escape(message)
+    token_block = ""
+    if refresh_token:
+        safe_token = html_lib.escape(refresh_token)
+        token_block = f"""
+        <h2>Refresh token — copy this value to Render Environment</h2>
+        <p><strong>Variable name:</strong> GOOGLE_CALENDAR_REFRESH_TOKEN</p>
+        <textarea readonly rows="4" style="width:100%;font-family:monospace">{safe_token}</textarea>
+        <p><strong>Important:</strong> Treat this token like a password. Do not send it to anyone and do not put it in GitHub.</p>
+        """
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{safe_title}</title><style>body{{font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 18px;line-height:1.6}}textarea{{padding:12px;box-sizing:border-box}}.ok{{color:#147d36}}</style></head>
+<body><h1>{safe_title}</h1><p>{safe_message}</p>{token_block}</body></html>"""
+    return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/google/auth")
+async def google_calendar_auth():
+    """Start Google OAuth consent for read-only access to the primary calendar."""
+    config = _google_oauth_config()
+    state = _make_google_oauth_state(config["state_secret"])
+    params = {
+        "client_id": config["client_id"],
+        "redirect_uri": config["redirect_uri"],
+        "response_type": "code",
+        "scope": GOOGLE_CALENDAR_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+    }
+    return RedirectResponse(f"{GOOGLE_AUTH_URL}?{urlencode(params)}", status_code=302)
+
+
+@app.get("/google/oauth2callback", response_class=HTMLResponse)
+async def google_calendar_oauth_callback(
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+):
+    """Exchange the OAuth authorization code and display the refresh token once."""
+    if error:
+        return _oauth_result_page("Google authorization was not completed", f"Google returned: {error}")
+    if not code or not state:
+        return _oauth_result_page("Google authorization incomplete", "The callback did not contain both code and state. Start again at /google/auth.")
+    try:
+        config = _google_oauth_config()
+    except HTTPException as exc:
+        return _oauth_result_page("Server configuration problem", str(exc.detail))
+    if not _verify_google_oauth_state(state, config["state_secret"]):
+        return _oauth_result_page("Authorization state rejected", "The security state is invalid or expired. Start again at /google/auth.")
+
+    form = {
+        "code": code,
+        "client_id": config["client_id"],
+        "client_secret": config["client_secret"],
+        "redirect_uri": config["redirect_uri"],
+        "grant_type": "authorization_code",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(GOOGLE_TOKEN_URL, data=form)
+            payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        return _oauth_result_page("Google token exchange failed", f"The server could not complete the token exchange: {type(exc).__name__}.")
+
+    if response.is_error:
+        error_description = payload.get("error_description") or payload.get("error") or "Unknown Google token error"
+        return _oauth_result_page("Google token exchange failed", str(error_description))
+    refresh_token = payload.get("refresh_token")
+    if not refresh_token:
+        return _oauth_result_page(
+            "Google did not return a refresh token",
+            "Try again from /google/auth. If Google still omits the token, remove this app's existing access in your Google Account security settings, then authorize again.",
+        )
+    return _oauth_result_page(
+        "Google Calendar connected successfully",
+        "Copy the refresh token below and add it to Render Environment as GOOGLE_CALENDAR_REFRESH_TOKEN. Then redeploy the service and test /calendar/status.",
+        refresh_token=refresh_token,
+    )
+
+
+async def _google_calendar_access_token() -> str:
+    config = _google_oauth_config()
+    refresh_token = os.getenv("GOOGLE_CALENDAR_REFRESH_TOKEN", "").strip()
+    if not refresh_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Google Calendar is not connected yet. Open /google/auth, authorize the calendar, then save GOOGLE_CALENDAR_REFRESH_TOKEN in Render Environment.",
+        )
+    form = {
+        "client_id": config["client_id"],
+        "client_secret": config["client_secret"],
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            response = await client.post(GOOGLE_TOKEN_URL, data=form)
+            payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Google token refresh request failed: {type(exc).__name__}.") from exc
+    if response.is_error or not payload.get("access_token"):
+        error = payload.get("error_description") or payload.get("error") or "Google did not return an access token"
+        status = 401 if payload.get("error") == "invalid_grant" else 502
+        raise HTTPException(status_code=status, detail=f"Google Calendar authorization failed: {error}")
+    return payload["access_token"]
+
+
+async def require_calendar_device_token(
+    x_calendar_token: Optional[str] = Header(default=None, alias="X-Calendar-Token"),
+):
+    """Protect private calendar endpoints from public, unauthenticated access."""
+    expected = os.getenv(CALENDAR_ACCESS_TOKEN_ENV, "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Calendar endpoints are not enabled yet. Set CALENDAR_ACCESS_TOKEN in Render Environment.",
+        )
+    if not x_calendar_token or not hmac.compare_digest(x_calendar_token, expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Calendar-Token header.")
+
+
+@app.get("/calendar/status", dependencies=[Depends(require_calendar_device_token)])
+async def google_calendar_status():
+    """Verify that the saved Google Calendar refresh token can be used."""
+    token = await _google_calendar_access_token()
+    return {
+        "status": "connected",
+        "calendar": "primary",
+        "access": "read-only",
+        "scope": GOOGLE_CALENDAR_SCOPE,
+        "token_refresh": "successful",
+    }
+
+
+def _calendar_clean_text(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    text = str(value)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(?:p|div|li|tr|h[1-6])\s*>", "\n", text)
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"https?://\S+", "קישור מצורף", text)
+    text = re.sub(r"[ \t\f\v]+", " ", text)
+    text = re.sub(r"\s*\n\s*", " ", text)
+    return text.strip()
+
+
+def _calendar_parse_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    tz = ZoneInfo(LOCATION["timezone"])
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed.astimezone(tz)
+
+
+def _hebrew_weekday(value: date) -> str:
+    return {
+        0: "יום שני", 1: "יום שלישי", 2: "יום רביעי",
+        3: "יום חמישי", 4: "יום שישי", 5: "יום שבת", 6: "יום ראשון",
+    }[value.weekday()]
+
+
+def _normalize_google_event(event: dict) -> Optional[dict]:
+    if event.get("status") == "cancelled":
+        return None
+    start = event.get("start") or {}
+    title = _calendar_clean_text(event.get("summary")) or "אירוע ללא כותרת"
+    description = _calendar_clean_text(event.get("description"))
+    if "dateTime" in start:
+        start_dt = _calendar_parse_datetime(start["dateTime"])
+        event_date = start_dt.date()
+        time_text = start_dt.strftime("%H:%M")
+        all_day = False
+    elif "date" in start:
+        event_date = date.fromisoformat(start["date"])
+        time_text = None
+        all_day = True
+    else:
+        return None
+    return {
+        "id": event.get("id"),
+        "title": title,
+        "description": description,
+        "date": event_date.isoformat(),
+        "weekday_he": _hebrew_weekday(event_date),
+        "time": time_text,
+        "all_day": all_day,
+    }
+
+
+async def _google_list_calendar_events(start: datetime, end: datetime) -> list[dict]:
+    access_token = await _google_calendar_access_token()
+    headers = {"Authorization": f"Bearer {access_token}"}
+    params = {
+        "timeMin": start.isoformat(timespec="seconds"),
+        "timeMax": end.isoformat(timespec="seconds"),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": 2500,
+        "timeZone": LOCATION["timezone"],
+    }
+    raw_events: list[dict] = []
+    page_token = None
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                page_params = dict(params)
+                if page_token:
+                    page_params["pageToken"] = page_token
+                response = await client.get(GOOGLE_EVENTS_URL, headers=headers, params=page_params)
+                response.raise_for_status()
+                payload = response.json()
+                raw_events.extend(payload.get("items", []))
+                page_token = payload.get("nextPageToken")
+                if not page_token:
+                    break
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = exc.response.json()
+        except ValueError:
+            detail = exc.response.text[:500]
+        status = 401 if exc.response.status_code == 401 else 502
+        raise HTTPException(status_code=status, detail={"source": "Google Calendar", "error": detail}) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Google Calendar request failed: {type(exc).__name__}: {str(exc)[:250]}") from exc
+
+    normalized = [_normalize_google_event(item) for item in raw_events]
+    return [item for item in normalized if item is not None]
+
+
+async def _next_shabbat_candle_lighting(now: datetime) -> datetime:
+    """Find the next candle-lighting event strictly after now using Hebcal."""
+    local_now = now.astimezone(ZoneInfo(LOCATION["timezone"]))
+    for offset in range(0, 9):
+        query_date = local_now.date() + timedelta(days=offset)
+        shabbat = await fetch_shabbat_data(query_date)
+        future = []
+        for event in shabbat.get("candle_lighting", []):
+            value = event.get("date")
+            if not value:
+                continue
+            candle_dt = _calendar_parse_datetime(value)
+            if candle_dt > local_now:
+                future.append(candle_dt)
+        if future:
+            return min(future)
+    raise HTTPException(status_code=502, detail="Hebcal did not return an upcoming candle-lighting time in the next 8 days.")
+
+
+async def fetch_calendar_today() -> dict:
+    tz = ZoneInfo(LOCATION["timezone"])
+    now = datetime.now(tz)
+    start = datetime.combine(now.date(), datetime.min.time(), tzinfo=tz)
+    end = start + timedelta(days=1)
+    events = await _google_list_calendar_events(start, end)
+    return {
+        "status": "ok",
+        "calendar": "primary",
+        "location_timezone": LOCATION["timezone"],
+        "date": now.date().isoformat(),
+        "range_start": start.isoformat(),
+        "range_end_exclusive": end.isoformat(),
+        "event_count": len(events),
+        "events": events,
+    }
+
+
+async def fetch_calendar_until_shabbat() -> dict:
+    tz = ZoneInfo(LOCATION["timezone"])
+    now = datetime.now(tz)
+    candle = await _next_shabbat_candle_lighting(now)
+    events = await _google_list_calendar_events(now, candle)
+    return {
+        "status": "ok",
+        "calendar": "primary",
+        "location_timezone": LOCATION["timezone"],
+        "range_start": now.isoformat(),
+        "until_shabbat_candle_lighting": candle.isoformat(),
+        "event_count": len(events),
+        "events": events,
+    }
+
+
+async def build_calendar_message(mode: str) -> dict:
+    tz = ZoneInfo(LOCATION["timezone"])
+    if mode == "today":
+        data = await fetch_calendar_today()
+        day = datetime.now(tz).date()
+        parts = [f"אלה האירועים וההודעות הרשומים ביומן Google שלך להיום, {_hebrew_weekday(day)}, {day.strftime('%d/%m/%Y')}."]
+        if not data["events"]:
+            parts.append("לא נמצאו אירועים ביומן להיום.")
+        for index, event in enumerate(data["events"], start=1):
+            when = "לאורך כל היום" if event["all_day"] else f"בשעה {event['time']}"
+            parts.append(f"אירוע מספר {index}, {when}. {event['title']}.")
+            if event["description"]:
+                parts.append(f"בהודעה או בתיאור האירוע נכתב: {event['description']}.")
+        parts.append("אלה כל האירועים שנמצאו ביומן להיום.")
+        return {"status": "ok", "mode": mode, "event_count": data["event_count"], "events": data["events"], "text": " ".join(parts)}
+
+    if mode == "until_shabbat":
+        data = await fetch_calendar_until_shabbat()
+        candle = _calendar_parse_datetime(data["until_shabbat_candle_lighting"])
+        parts = [
+            "אלה האירועים וההודעות העתידיים הרשומים ביומן Google שלך, מעכשיו ועד כניסת השבת הקרובה.",
+            f"כניסת השבת ביום {_hebrew_weekday(candle.date())}, בשעה {candle.strftime('%H:%M')}.",
+        ]
+        if not data["events"]:
+            parts.append("לא נמצאו אירועים נוספים ביומן עד כניסת השבת.")
+        for index, event in enumerate(data["events"], start=1):
+            event_day = date.fromisoformat(event["date"])
+            date_phrase = f"{_hebrew_weekday(event_day)}, {event_day.strftime('%d/%m')}"
+            when = "לאורך כל היום" if event["all_day"] else f"בשעה {event['time']}"
+            parts.append(f"אירוע מספר {index}, ביום {date_phrase}, {when}. {event['title']}.")
+            if event["description"]:
+                parts.append(f"בהודעה או בתיאור האירוע נכתב: {event['description']}.")
+        parts.append("סיימתי לעבור על האירועים עד כניסת השבת.")
+        return {
+            "status": "ok", "mode": mode, "event_count": data["event_count"],
+            "until_shabbat_candle_lighting": data["until_shabbat_candle_lighting"],
+            "events": data["events"], "text": " ".join(parts),
+        }
+    raise HTTPException(status_code=400, detail="Unknown calendar reading mode.")
+
+
+@app.get("/calendar/today", dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_today():
+    """Return all primary-calendar events for the current local calendar day."""
+    return await fetch_calendar_today()
+
+
+@app.get("/calendar/today/message", dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_today_message():
+    return await build_calendar_message("today")
+
+
+@app.get("/calendar/until-shabbat", dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_until_shabbat():
+    """Return upcoming primary-calendar events from now until next candle lighting."""
+    return await fetch_calendar_until_shabbat()
+
+
+@app.get("/calendar/until-shabbat/message", dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_until_shabbat_message():
+    return await build_calendar_message("until_shabbat")
+
+
+# Calendar audio jobs use the same Gemini source PCM and ESP32 conversion as
+# the existing Shabbat, weather, and zmanim features. Each mode has its own cache.
+_calendar_audio_jobs = {
+    "today": {
+        "lock": asyncio.Lock(), "task": None, "task_key": None,
+        "pcm": None, "source_pcm": None, "cache_key": None, "cache_at": None, "message": None,
+        "state": {"status": "idle", "error": None},
+    },
+    "until_shabbat": {
+        "lock": asyncio.Lock(), "task": None, "task_key": None,
+        "pcm": None, "source_pcm": None, "cache_key": None, "cache_at": None, "message": None,
+        "state": {"status": "idle", "error": None},
+    },
+}
+
+
+def _calendar_audio_cache_fresh(job: dict, key: str) -> bool:
+    if not job["pcm"] or job["cache_key"] != key or not job["cache_at"]:
+        return False
+    age = (datetime.now(ZoneInfo(LOCATION["timezone"])) - job["cache_at"]).total_seconds()
+    return age < GOOGLE_CALENDAR_AUDIO_TTL_SECONDS
+
+
+async def _run_calendar_audio_job(mode: str, message: dict, key: str):
+    job = _calendar_audio_jobs[mode]
+    started = datetime.now(ZoneInfo(LOCATION["timezone"]))
+    try:
+        job["state"] = {"status": "generating", "phase": "gemini_tts", "error": None, "mode": mode}
+        source_pcm = await generate_gemini_pcm(message["text"])
+        job["state"] = {"status": "generating", "phase": "pcm_conversion", "error": None, "mode": mode}
+        esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
+        job["source_pcm"] = source_pcm
+        job["pcm"] = esp32_pcm
+        job["cache_key"] = key
+        job["cache_at"] = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        job["state"] = {
+            "status": "ready", "phase": "ready", "error": None, "mode": mode,
+            "event_count": message.get("event_count", 0),
+            "duration_seconds": round(len(esp32_pcm) / 16000.0, 2),
+            "generation_seconds": round((job["cache_at"] - started).total_seconds(), 2),
+            "cache_ttl_minutes": GOOGLE_CALENDAR_AUDIO_TTL_SECONDS / 60,
+        }
+        return source_pcm, esp32_pcm
+    except HTTPException as exc:
+        job["state"] = {"status": "error", "mode": mode, "error": str(exc.detail)[:700]}
+        return None
+    except Exception as exc:
+        job["state"] = {
+            "status": "error", "mode": mode,
+            "error": f"Calendar audio generation failed: {type(exc).__name__}: {str(exc)[:300]}",
+        }
+        return None
+
+
+async def _get_or_start_calendar_audio(mode: str, message: dict):
+    job = _calendar_audio_jobs[mode]
+    key = hashlib.sha256(message["text"].encode("utf-8")).hexdigest()
+    async with job["lock"]:
+        if _calendar_audio_cache_fresh(job, key):
+            job["state"] = {**job["state"], "status": "ready", "error": None}
+            return (job["source_pcm"], job["pcm"]), None, True
+        if job["task"] is not None and not job["task"].done() and job["task_key"] == key:
+            return None, job["task"], False
+        job["task_key"] = key
+        job["message"] = message
+        job["state"] = {"status": "generating", "mode": mode, "error": None}
+        job["task"] = asyncio.create_task(_run_calendar_audio_job(mode, message, key))
+        return None, job["task"], False
+
+
+async def _prepare_calendar_audio(mode: str) -> dict:
+    message = await build_calendar_message(mode)
+    cached, task, was_cached = await _get_or_start_calendar_audio(mode, message)
+    state = dict(_calendar_audio_jobs[mode]["state"])
+    return {
+        **state,
+        "status": "ready" if was_cached else state.get("status", "generating"),
+        "cached": was_cached,
+        "event_count": message.get("event_count", 0),
+    }
+
+
+async def _get_calendar_audio(mode: str) -> tuple[dict, bytes, bytes]:
+    job = _calendar_audio_jobs[mode]
+    # Prefer the exact recording prepared by the preceding /prepare + /status flow.
+    if job["task"] is not None and not job["task"].done():
+        pair = await job["task"]
+        if not pair:
+            raise HTTPException(status_code=502, detail={"error": "Google Calendar audio generation failed.", **job["state"]})
+        return job["message"], pair[0], pair[1]
+    if job["state"].get("status") == "ready" and job["cache_at"] is not None:
+        age = (datetime.now(ZoneInfo(LOCATION["timezone"])) - job["cache_at"]).total_seconds()
+        if age < GOOGLE_CALENDAR_AUDIO_TTL_SECONDS and job["source_pcm"] and job["pcm"]:
+            return job["message"], job["source_pcm"], job["pcm"]
+
+    message = await build_calendar_message(mode)
+    cached, task, was_cached = await _get_or_start_calendar_audio(mode, message)
+    if was_cached:
+        return message, cached[0], cached[1]
+    if task is None:
+        raise HTTPException(status_code=503, detail="Google Calendar audio generation did not start.")
+    pair = await task
+    if not pair:
+        raise HTTPException(status_code=502, detail={"error": "Google Calendar audio generation failed.", **job["state"]})
+    return message, pair[0], pair[1]
+
+
+@app.get("/calendar/today/prepare", dependencies=[Depends(require_calendar_device_token)])
+async def prepare_calendar_today_audio():
+    """Start asynchronous TTS generation for today's calendar messages."""
+    return await _prepare_calendar_audio("today")
+
+
+@app.get("/calendar/today/status", dependencies=[Depends(require_calendar_device_token)])
+async def calendar_today_audio_status():
+    return dict(_calendar_audio_jobs["today"]["state"])
+
+
+@app.get("/calendar/today/tts", response_class=Response, responses={200: {"content": {"audio/wav": {}}, "description": "Today's Google Calendar messages as Hebrew WAV."}}, dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_today_tts():
+    message, source_pcm, esp32_pcm = await _get_calendar_audio("today")
+    return Response(content=pcm_to_wav(source_pcm), media_type="audio/wav", headers={"Content-Disposition": 'inline; filename="google_calendar_today.wav"', "Cache-Control": "no-store"})
+
+
+@app.get("/calendar/today/tts/esp32", response_class=Response, responses={200: {"content": {"application/octet-stream": {}}, "description": "Today's Google Calendar messages as raw ESP32 PCM."}}, dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_today_tts_esp32():
+    message, source_pcm, esp32_pcm = await _get_calendar_audio("today")
+    return Response(content=esp32_pcm, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="google_calendar_today_16000_mono_u8.pcm"', "Cache-Control": "no-store", "X-Audio-Format": "PCM unsigned 8-bit mono 16000 Hz"})
+
+
+@app.get("/calendar/until-shabbat/prepare", dependencies=[Depends(require_calendar_device_token)])
+async def prepare_calendar_until_shabbat_audio():
+    """Start asynchronous TTS generation for all calendar messages until Shabbat."""
+    return await _prepare_calendar_audio("until_shabbat")
+
+
+@app.get("/calendar/until-shabbat/status", dependencies=[Depends(require_calendar_device_token)])
+async def calendar_until_shabbat_audio_status():
+    return dict(_calendar_audio_jobs["until_shabbat"]["state"])
+
+
+@app.get("/calendar/until-shabbat/tts", response_class=Response, responses={200: {"content": {"audio/wav": {}}, "description": "Google Calendar messages until Shabbat as Hebrew WAV."}}, dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_until_shabbat_tts():
+    message, source_pcm, esp32_pcm = await _get_calendar_audio("until_shabbat")
+    return Response(content=pcm_to_wav(source_pcm), media_type="audio/wav", headers={"Content-Disposition": 'inline; filename="google_calendar_until_shabbat.wav"', "Cache-Control": "no-store"})
+
+
+@app.get("/calendar/until-shabbat/tts/esp32", response_class=Response, responses={200: {"content": {"application/octet-stream": {}}, "description": "Google Calendar messages until Shabbat as raw ESP32 PCM."}}, dependencies=[Depends(require_calendar_device_token)])
+async def get_calendar_until_shabbat_tts_esp32():
+    message, source_pcm, esp32_pcm = await _get_calendar_audio("until_shabbat")
+    return Response(content=esp32_pcm, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="google_calendar_until_shabbat_16000_mono_u8.pcm"', "Cache-Control": "no-store", "X-Audio-Format": "PCM unsigned 8-bit mono 16000 Hz"})
