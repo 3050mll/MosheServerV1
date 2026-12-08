@@ -1,5 +1,5 @@
 """
-Shabbat Voice Server - V13.0 (Shabbat + Weather + Zmanim + Google Calendar + Parasha summary)
+Shabbat Voice Server - V13.1 (backward-compatible Parasha summary timeout and 300-word limit)
 Hebcal -> Hebrew announcement -> Gemini 2.5 Flash Preview TTS.
 
 The API key must be stored in Render Environment as GEMINI_API_KEY.
@@ -33,7 +33,7 @@ app = FastAPI(
         "read-only Google Calendar event readings, weekly Parasha summaries, Hebrew announcements, and Gemini TTS audio. "
         "Weather forecasts are supplied by WeatherAPI.com; zmanim and candle-lighting times by Hebcal; Parasha texts by Sefaria."
     ),
-    version="13.0.0",
+    version="13.1.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -55,7 +55,7 @@ LOCATION = {
 GEMINI_VOICE = os.getenv("GEMINI_TTS_VOICE", "Kore")
 # Text-generation model used only to summarize the weekly Parasha.
 # It uses the existing GEMINI_API_KEY; no additional API key is required.
-GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_TEXT_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
     f"models/{GEMINI_TEXT_MODEL}:generateContent"
@@ -63,6 +63,7 @@ GEMINI_TEXT_URL = (
 SEFARIA_CALENDAR_URL = "https://www.sefaria.org/api/calendars"
 SEFARIA_TEXTS_V3_URL = "https://www.sefaria.org/api/v3/texts"
 PARASHA_MAX_CHARS = 4000
+PARASHA_MAX_WORDS = 300
 SAMPLE_RATE = 24000
 CHANNELS = 1
 SAMPLE_WIDTH_BYTES = 2  # signed 16-bit PCM
@@ -722,7 +723,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V13.0: Shabbat + Weather + MGA 72 zmanim + Google Calendar + Weekly Parasha summary + Gemini TTS",
+        "stage": "V13.1: V12-compatible Shabbat + Weather + MGA 72 zmanim + Google Calendar + Weekly Parasha summary + Gemini TTS",
         "location": LOCATION["name"],
     }
 
@@ -1407,17 +1408,41 @@ async def fetch_parasha_source_text(info: dict) -> str:
 
 
 def _enforce_parasha_summary_limit(text: str) -> str:
-    """Normalize and enforce a strict 4,000-character limit at a sentence boundary."""
+    """Normalize and enforce both the 300-word and 4,000-character limits."""
     text = re.sub(r"\s+", " ", text).strip()
     text = text.strip('"“” ״')
-    if len(text) <= PARASHA_MAX_CHARS:
-        return text
-    shortened = text[:PARASHA_MAX_CHARS]
-    stops = [shortened.rfind(mark) for mark in (".", "!", "?", "׃")]
-    last_stop = max(stops)
-    if last_stop >= 3000:
-        return shortened[: last_stop + 1].rstrip()
-    return shortened[: PARASHA_MAX_CHARS - 1].rstrip() + "…"
+
+    # First apply the word limit. Python whitespace splitting counts each Hebrew
+    # word (including attached punctuation) as one spoken word.
+    words = text.split()
+    if len(words) > PARASHA_MAX_WORDS:
+        shortened_words = " ".join(words[:PARASHA_MAX_WORDS])
+        stops = [shortened_words.rfind(mark) for mark in (".", "!", "?", "׃")]
+        last_stop = max(stops)
+        # Prefer a complete sentence when the cut point is reasonably close
+        # to the word limit; otherwise keep the 300-word hard maximum.
+        if last_stop >= int(len(shortened_words) * 0.75):
+            text = shortened_words[: last_stop + 1].rstrip()
+        else:
+            text = shortened_words.rstrip(" ,;:") + "…"
+
+    # Then enforce the strict character cap as a second, independent guard.
+    if len(text) > PARASHA_MAX_CHARS:
+        shortened = text[:PARASHA_MAX_CHARS]
+        stops = [shortened.rfind(mark) for mark in (".", "!", "?", "׃")]
+        last_stop = max(stops)
+        if last_stop >= int(PARASHA_MAX_CHARS * 0.75):
+            text = shortened[: last_stop + 1].rstrip()
+        else:
+            text = shortened[: PARASHA_MAX_CHARS - 1].rstrip() + "…"
+
+    # Final defensive checks ensure that future prompt changes cannot bypass limits.
+    words = text.split()
+    if len(words) > PARASHA_MAX_WORDS:
+        text = " ".join(words[:PARASHA_MAX_WORDS]).rstrip(" ,;:") + "…"
+    if len(text) > PARASHA_MAX_CHARS:
+        text = text[:PARASHA_MAX_CHARS - 1].rstrip() + "…"
+    return text
 
 
 async def generate_parasha_summary_text(info: dict, source_text: str) -> str:
@@ -1431,23 +1456,24 @@ async def generate_parasha_summary_text(info: dict, source_text: str) -> str:
         "מדויקת וטבעית להקראה בקול.\n"
         f"שם הפרשה: {info['parasha_he']} ({info['parasha_en']}).\n"
         "כללים מחייבים:\n"
-        "1. התקציר יהיה עד 3,500 תווים כולל רווחים, כדי להישאר בבטחה מתחת לתקרה של 4,000 תווים.\n"
+        "1. כתוב תקציר של כ-300 מילים, אך לעולם אל תעבור 300 מילים או 4,000 תווים כולל רווחים.\n"
         "2. התבסס על הטקסט המצורף בלבד. אל תמציא אירועים, דמויות או פרטים שאינם בפרשה.\n"
         "3. הצג את רצף האירועים המרכזיים, הדמויות, ההחלטות והתוצאות החשובות.\n"
         "4. כתוב ברצף של פסקאות קצרות, בלי טבלאות, בלי Markdown ובלי רשימות ארוכות.\n"
         "5. אל תוסיף פרשנות אישית או מדרש שאינם מופיעים במפורש במקור.\n"
         "6. פתח במשפט המציין את שם הפרשה וסיים במשפט מסכם קצר.\n"
-        "7. אין לצטט פסוקים ארוכים. התקציר מיועד להקראה קולית.\n\n"
+        "7. אין לצטט פסוקים ארוכים. התקציר מיועד להקראה קולית.\n"
+        "8. העדף להגיע לכ-300 מילים, אך אל תאריך מעבר לכך ואל תחרוג מ-4,000 תווים.\n\n"
         "טקסט הפרשה המלא מתוך Sefaria:\n"
         f"{source_text}"
     )
     request_body = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2600},
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1400},
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json", "Accept": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=240.0) as client:
             response = await client.post(GEMINI_TEXT_URL, headers=headers, json=request_body)
             if response.is_error:
                 try:
@@ -1462,7 +1488,11 @@ async def generate_parasha_summary_text(info: dict, source_text: str) -> str:
                 )
             payload = response.json()
     except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Gemini Parasha summary request timed out.") from exc
+        raise HTTPException(
+            status_code=504,
+            detail={"error": "Gemini Parasha summary request timed out.",
+                    "model": GEMINI_TEXT_MODEL, "timeout_seconds": 240},
+        ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Gemini summary connection failed: {exc}") from exc
     except ValueError as exc:
@@ -2043,6 +2073,10 @@ async def require_calendar_device_token(
     x_calendar_token: Optional[str] = Header(default=None, alias="X-Calendar-Token"),
 ):
     """Protect private calendar endpoints from public, unauthenticated access."""
+    # Backward compatibility: this server intentionally does not impose a
+    # minimum length on CALENDAR_ACCESS_TOKEN. It compares the exact value
+    # received in X-Calendar-Token with the value stored in Render. The ESP32
+    # sketch separately accepts the user's existing 10-character token.
     expected = os.getenv(CALENDAR_ACCESS_TOKEN_ENV, "").strip()
     if not expected:
         raise HTTPException(
