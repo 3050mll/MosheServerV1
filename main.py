@@ -1,5 +1,5 @@
 """
-Shabbat Voice Server - V12.0 (Google Calendar read-only + Shabbat + Weather + Zmanim)
+Shabbat Voice Server - V13.0 (Shabbat + Weather + Zmanim + Google Calendar + Parasha summary)
 Hebcal -> Hebrew announcement -> Gemini 2.5 Flash Preview TTS.
 
 The API key must be stored in Render Environment as GEMINI_API_KEY.
@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import wave
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -30,10 +30,10 @@ app = FastAPI(
     title="Shabbat Voice Server",
     description=(
         "Shabbat information, Petah Tikva weather forecasts, Magen Avraham 72-minute zmanim, "
-        "read-only Google Calendar event readings, Hebrew announcements, and Gemini TTS audio. "
-        "Weather forecasts are supplied by WeatherAPI.com; zmanim and candle-lighting times by Hebcal."
+        "read-only Google Calendar event readings, weekly Parasha summaries, Hebrew announcements, and Gemini TTS audio. "
+        "Weather forecasts are supplied by WeatherAPI.com; zmanim and candle-lighting times by Hebcal; Parasha texts by Sefaria."
     ),
-    version="12.0.0",
+    version="13.0.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -53,6 +53,16 @@ LOCATION = {
 }
 
 GEMINI_VOICE = os.getenv("GEMINI_TTS_VOICE", "Kore")
+# Text-generation model used only to summarize the weekly Parasha.
+# It uses the existing GEMINI_API_KEY; no additional API key is required.
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
+GEMINI_TEXT_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{GEMINI_TEXT_MODEL}:generateContent"
+)
+SEFARIA_CALENDAR_URL = "https://www.sefaria.org/api/calendars"
+SEFARIA_TEXTS_V3_URL = "https://www.sefaria.org/api/v3/texts"
+PARASHA_MAX_CHARS = 4000
 SAMPLE_RATE = 24000
 CHANNELS = 1
 SAMPLE_WIDTH_BYTES = 2  # signed 16-bit PCM
@@ -169,7 +179,7 @@ async def build_announcement(dt: Optional[date] = None) -> dict:
     }
 
 
-async def generate_gemini_pcm(text: str) -> bytes:
+async def generate_gemini_pcm(text: str, timeout_seconds: float = 120.0) -> bytes:
     """
     Generate Hebrew speech with Gemini 2.5 Flash Preview TTS.
     The response is expected to contain raw 24kHz mono signed 16-bit PCM.
@@ -218,7 +228,7 @@ async def generate_gemini_pcm(text: str) -> bytes:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 GEMINI_URL,
                 headers=headers,
@@ -712,7 +722,7 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 async def root():
     return {
         "message": "Shabbat Voice Server is running",
-        "stage": "V12.0: Shabbat + Weather + MGA 72 zmanim + Google Calendar voice + Gemini TTS",
+        "stage": "V13.0: Shabbat + Weather + MGA 72 zmanim + Google Calendar + Weekly Parasha summary + Gemini TTS",
         "location": LOCATION["name"],
     }
 
@@ -1237,6 +1247,420 @@ async def get_zmanim_tts_esp32():
         "X-Audio-Duration-Seconds": f"{len(esp32_pcm) / 16000.0:.3f}",
     }
     return Response(content=esp32_pcm, media_type="application/octet-stream", headers=headers)
+
+
+# ---------------------------
+# WEEKLY PARASHA SUMMARY (V13.0)
+# ---------------------------
+# Calendar and Hebrew source text are retrieved from Sefaria. diaspora=0 selects
+# the Israel reading schedule. Gemini text generation creates a Hebrew summary
+# capped at 4,000 characters; Gemini TTS then speaks the complete summary in one
+# TTS request (no chunking). Audio is cached in memory for up to six days.
+
+PARASHA_CACHE_TTL_SECONDS = 6 * 24 * 60 * 60
+_parasha_summary_lock = asyncio.Lock()
+_parasha_summary_cache: Optional[dict] = None
+_parasha_summary_cache_key: Optional[str] = None
+_parasha_summary_cache_at: Optional[datetime] = None
+
+_parasha_audio_lock = asyncio.Lock()
+_parasha_audio_task: Optional[asyncio.Task] = None
+_parasha_audio_task_key: Optional[str] = None
+_parasha_audio_pcm: Optional[bytes] = None
+_parasha_audio_source_pcm: Optional[bytes] = None
+_parasha_audio_cache_key: Optional[str] = None
+_parasha_audio_cache_at: Optional[datetime] = None
+_parasha_audio_state: dict = {"status": "idle", "error": None}
+
+
+def _parasha_cache_key(info: dict) -> str:
+    value = f"{info.get('ref', '')}|{info.get('display_name_he', '')}|Israel"
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def fetch_weekly_parasha_info() -> dict:
+    """Resolve this week's Israeli Parasha and its Sefaria reference."""
+    local_today = datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+    params = {
+        "diaspora": "0",  # Israel calendar, not diaspora calendar.
+        "timezone": LOCATION["timezone"],
+        "year": local_today.year,
+        "month": local_today.month,
+        "day": local_today.day,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(SEFARIA_CALENDAR_URL, params=params)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Sefaria calendar request timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Sefaria calendar request failed.", "http_status": exc.response.status_code,
+                    "response": exc.response.text[:500]},
+        ) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Could not retrieve the weekly Parasha from Sefaria: {exc}") from exc
+
+    items = payload.get("calendar_items", [])
+    parasha_item = None
+    for item in items:
+        title = item.get("title") or {}
+        title_en = str(title.get("en", "")).strip().lower()
+        title_he = str(title.get("he", "")).strip()
+        if title_en in {"parashat hashavua", "parashat hashavua (israel)"} or title_he == "פרשת השבוע":
+            parasha_item = item
+            break
+
+    if not parasha_item:
+        raise HTTPException(
+            status_code=502,
+            detail="Sefaria did not return a weekly Parasha item for the current Israel date.",
+        )
+
+    ref = parasha_item.get("ref")
+    if not ref:
+        # Sefaria calendar entries also expose a URL-style Ref in many responses.
+        ref = str(parasha_item.get("url", "")).replace("_", " ")
+    if not ref:
+        raise HTTPException(status_code=502, detail="Sefaria returned a Parasha without a text reference.")
+
+    display_value = parasha_item.get("displayValue") or {}
+    display_name_he = display_value.get("he") or parasha_item.get("heRef") or "פרשת השבוע"
+    display_name_en = display_value.get("en") or "Weekly Parasha"
+    return {
+        "status": "ok",
+        "date": payload.get("date") or local_today.isoformat(),
+        "calendar": "Israel",
+        "parasha_he": display_name_he,
+        "parasha_en": display_name_en,
+        "ref": ref,
+        "sefaria_url": "https://www.sefaria.org/" + str(parasha_item.get("url") or quote(ref, safe="")),
+        "source": "Sefaria Calendar API",
+    }
+
+
+def _flatten_sefaria_text(value) -> list[str]:
+    """Flatten Sefaria's nested text arrays into a list of Hebrew text segments."""
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        result: list[str] = []
+        for item in value:
+            result.extend(_flatten_sefaria_text(item))
+        return result
+    if isinstance(value, dict):
+        # Handle common text containers without accidentally including metadata.
+        for key in ("text", "he", "contents"):
+            if key in value:
+                return _flatten_sefaria_text(value[key])
+    return []
+
+
+async def fetch_parasha_source_text(info: dict) -> str:
+    """Retrieve the original Hebrew Torah text for the Sefaria Parasha Ref."""
+    encoded_ref = quote(str(info["ref"]), safe="")
+    url = f"{SEFARIA_TEXTS_V3_URL}/{encoded_ref}"
+    params = {"version": "hebrew", "return_format": "text_only"}
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Sefaria Torah text request timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Sefaria Torah text request failed.", "http_status": exc.response.status_code,
+                    "response": exc.response.text[:500], "ref": info["ref"]},
+        ) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Could not retrieve Torah text from Sefaria: {exc}") from exc
+
+    versions = payload.get("versions") or []
+    text_value = None
+    if versions and isinstance(versions, list):
+        text_value = versions[0].get("text")
+    if text_value is None:
+        text_value = payload.get("text") or payload.get("he")
+
+    segments = _flatten_sefaria_text(text_value)
+    cleaned_segments = []
+    for segment in segments:
+        segment = html_lib.unescape(re.sub(r"<[^>]+>", " ", str(segment)))
+        segment = re.sub(r"\s+", " ", segment).strip()
+        if segment:
+            cleaned_segments.append(segment)
+    source_text = " ".join(cleaned_segments).strip()
+    if len(source_text) < 300:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Sefaria returned an empty or unexpectedly short Parasha text.",
+                    "ref": info["ref"], "text_chars": len(source_text)},
+        )
+    if len(source_text) > 180000:
+        raise HTTPException(status_code=413, detail="The retrieved Parasha text is unexpectedly large; refusing to send it to Gemini.")
+    return source_text
+
+
+def _enforce_parasha_summary_limit(text: str) -> str:
+    """Normalize and enforce a strict 4,000-character limit at a sentence boundary."""
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.strip('"“” ״')
+    if len(text) <= PARASHA_MAX_CHARS:
+        return text
+    shortened = text[:PARASHA_MAX_CHARS]
+    stops = [shortened.rfind(mark) for mark in (".", "!", "?", "׃")]
+    last_stop = max(stops)
+    if last_stop >= 3000:
+        return shortened[: last_stop + 1].rstrip()
+    return shortened[: PARASHA_MAX_CHARS - 1].rstrip() + "…"
+
+
+async def generate_parasha_summary_text(info: dict, source_text: str) -> str:
+    """Ask Gemini text generation for a faithful Hebrew summary of up to 4,000 chars."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured in Render Environment.")
+
+    prompt = (
+        "אתה מסכם את פרשת השבוע בעברית. קרא את הטקסט המקראי המצורף וסכם אותו בעברית ברורה, "
+        "מדויקת וטבעית להקראה בקול.\n"
+        f"שם הפרשה: {info['parasha_he']} ({info['parasha_en']}).\n"
+        "כללים מחייבים:\n"
+        "1. התקציר יהיה עד 3,500 תווים כולל רווחים, כדי להישאר בבטחה מתחת לתקרה של 4,000 תווים.\n"
+        "2. התבסס על הטקסט המצורף בלבד. אל תמציא אירועים, דמויות או פרטים שאינם בפרשה.\n"
+        "3. הצג את רצף האירועים המרכזיים, הדמויות, ההחלטות והתוצאות החשובות.\n"
+        "4. כתוב ברצף של פסקאות קצרות, בלי טבלאות, בלי Markdown ובלי רשימות ארוכות.\n"
+        "5. אל תוסיף פרשנות אישית או מדרש שאינם מופיעים במפורש במקור.\n"
+        "6. פתח במשפט המציין את שם הפרשה וסיים במשפט מסכם קצר.\n"
+        "7. אין לצטט פסוקים ארוכים. התקציר מיועד להקראה קולית.\n\n"
+        "טקסט הפרשה המלא מתוך Sefaria:\n"
+        f"{source_text}"
+    )
+    request_body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2600},
+    }
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json", "Accept": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(GEMINI_TEXT_URL, headers=headers, json=request_body)
+            if response.is_error:
+                try:
+                    details = response.json()
+                except ValueError:
+                    details = response.text[:1000]
+                raise HTTPException(
+                    status_code=502,
+                    detail={"error": "Gemini Parasha summary generation failed.",
+                            "model": GEMINI_TEXT_MODEL, "http_status": response.status_code,
+                            "gemini_response": details},
+                )
+            payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Gemini Parasha summary request timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini summary connection failed: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Gemini returned invalid JSON for the Parasha summary.") from exc
+
+    try:
+        candidate = payload["candidates"][0]
+        parts = candidate["content"]["parts"]
+        summary = "\n".join(part.get("text", "") for part in parts if part.get("text"))
+    except (IndexError, KeyError, TypeError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Gemini did not return a text summary.", "response_keys": list(payload.keys())},
+        ) from exc
+
+    summary = _enforce_parasha_summary_limit(summary)
+    if len(summary) < 300:
+        raise HTTPException(status_code=502, detail="Gemini returned an unexpectedly short Parasha summary.")
+    return summary
+
+
+async def build_parasha_summary(info: Optional[dict] = None) -> dict:
+    """Return the cached weekly summary or generate a fresh one."""
+    global _parasha_summary_cache, _parasha_summary_cache_key, _parasha_summary_cache_at
+    if info is None:
+        info = await fetch_weekly_parasha_info()
+    key = _parasha_cache_key(info)
+    async with _parasha_summary_lock:
+        now = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        if (
+            _parasha_summary_cache is not None
+            and _parasha_summary_cache_key == key
+            and _parasha_summary_cache_at is not None
+            and (now - _parasha_summary_cache_at).total_seconds() < PARASHA_CACHE_TTL_SECONDS
+        ):
+            return dict(_parasha_summary_cache)
+
+        source_text = await fetch_parasha_source_text(info)
+        summary = await generate_parasha_summary_text(info, source_text)
+        result = {
+            **info,
+            "summary": summary,
+            "char_count": len(summary),
+            "max_chars": PARASHA_MAX_CHARS,
+            "generated_at": now.isoformat(),
+            "summary_model": GEMINI_TEXT_MODEL,
+            "source_text_provider": "Sefaria",
+        }
+        _parasha_summary_cache = result
+        _parasha_summary_cache_key = key
+        _parasha_summary_cache_at = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        return dict(result)
+
+
+@app.get("/parasha")
+async def get_weekly_parasha():
+    """Return this week's Israeli Parasha name and Sefaria source reference."""
+    return await fetch_weekly_parasha_info()
+
+
+@app.get("/parasha/summary")
+async def get_weekly_parasha_summary():
+    """Generate or reuse a Hebrew weekly Parasha summary capped at 4,000 characters."""
+    return await build_parasha_summary()
+
+
+def _parasha_audio_cache_is_fresh(key: str) -> bool:
+    if not _parasha_audio_pcm or _parasha_audio_cache_key != key or not _parasha_audio_cache_at:
+        return False
+    age = (datetime.now(ZoneInfo(LOCATION["timezone"])) - _parasha_audio_cache_at).total_seconds()
+    return age < PARASHA_CACHE_TTL_SECONDS
+
+
+async def _run_parasha_audio_job(info: dict, key: str) -> Optional[tuple[bytes, bytes]]:
+    global _parasha_audio_pcm, _parasha_audio_source_pcm
+    global _parasha_audio_cache_key, _parasha_audio_cache_at, _parasha_audio_state
+    started = datetime.now(ZoneInfo(LOCATION["timezone"]))
+    try:
+        _parasha_audio_state = {"status": "generating", "phase": "summary", "error": None,
+                                "parasha": info.get("parasha_he"), "ref": info.get("ref")}
+        summary_data = await build_parasha_summary(info)
+        summary = summary_data["summary"]
+        _parasha_audio_state = {"status": "generating", "phase": "gemini_tts", "error": None,
+                                "parasha": info.get("parasha_he"), "char_count": len(summary)}
+        # One TTS request for the entire summary; the 4,000-character cap prevents chunking.
+        source_pcm = await generate_gemini_pcm(summary, timeout_seconds=240.0)
+        _parasha_audio_state = {"status": "generating", "phase": "pcm_conversion", "error": None,
+                                "parasha": info.get("parasha_he"), "char_count": len(summary)}
+        esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
+        _parasha_audio_source_pcm = source_pcm
+        _parasha_audio_pcm = esp32_pcm
+        _parasha_audio_cache_key = key
+        _parasha_audio_cache_at = datetime.now(ZoneInfo(LOCATION["timezone"]))
+        _parasha_audio_state = {
+            "status": "ready", "phase": "ready", "error": None,
+            "parasha": info.get("parasha_he"), "ref": info.get("ref"),
+            "summary_char_count": len(summary), "summary_max_chars": PARASHA_MAX_CHARS,
+            "duration_seconds": round(len(esp32_pcm) / 16000.0, 2),
+            "generated_at": _parasha_audio_cache_at.isoformat(),
+            "generation_seconds": round((_parasha_audio_cache_at - started).total_seconds(), 2),
+            "cache_ttl_hours": PARASHA_CACHE_TTL_SECONDS / 3600,
+        }
+        return source_pcm, esp32_pcm
+    except HTTPException as exc:
+        _parasha_audio_state = {"status": "error", "error": str(exc.detail)[:1000]}
+        return None
+    except Exception as exc:
+        _parasha_audio_state = {
+            "status": "error",
+            "error": f"Parasha audio generation failed: {type(exc).__name__}: {str(exc)[:500]}",
+        }
+        return None
+
+
+async def _get_or_start_parasha_audio(info: dict):
+    global _parasha_audio_task, _parasha_audio_task_key, _parasha_audio_state
+    key = _parasha_cache_key(info)
+    async with _parasha_audio_lock:
+        if _parasha_audio_cache_is_fresh(key):
+            _parasha_audio_state = {**_parasha_audio_state, "status": "ready", "error": None}
+            return (_parasha_audio_source_pcm, _parasha_audio_pcm), None, True
+        if (
+            _parasha_audio_task is not None
+            and not _parasha_audio_task.done()
+            and _parasha_audio_task_key == key
+        ):
+            return None, _parasha_audio_task, False
+        _parasha_audio_task_key = key
+        _parasha_audio_state = {"status": "generating", "phase": "starting", "error": None,
+                                "parasha": info.get("parasha_he"), "ref": info.get("ref")}
+        _parasha_audio_task = asyncio.create_task(_run_parasha_audio_job(info, key))
+        return None, _parasha_audio_task, False
+
+
+@app.get("/parasha/prepare")
+async def prepare_parasha_audio():
+    """Start weekly Parasha summary and its single TTS generation job asynchronously."""
+    info = await fetch_weekly_parasha_info()
+    cached_audio, task, cached = await _get_or_start_parasha_audio(info)
+    if cached:
+        return {"status": "ready", "cached": True, **_parasha_audio_state}
+    return {
+        "status": "generating", "cached": False,
+        "parasha": info.get("parasha_he"), "ref": info.get("ref"),
+        "message": "Parasha summary and voice generation started. Poll /parasha/status.",
+    }
+
+
+@app.get("/parasha/status")
+async def parasha_audio_status():
+    """Return status of the current weekly Parasha summary and audio job."""
+    return dict(_parasha_audio_state)
+
+
+async def get_or_generate_parasha_pcm() -> tuple[dict, bytes, bytes]:
+    info = await fetch_weekly_parasha_info()
+    cached_audio, task, cached = await _get_or_start_parasha_audio(info)
+    if cached:
+        return _parasha_summary_cache or info, cached_audio[0], cached_audio[1]
+    if task is None:
+        raise HTTPException(status_code=503, detail="Parasha audio generation did not start.")
+    audio_pair = await task
+    if not audio_pair:
+        raise HTTPException(status_code=502, detail={"error": "Parasha audio generation failed.", **_parasha_audio_state})
+    return _parasha_summary_cache or info, audio_pair[0], audio_pair[1]
+
+
+@app.get("/parasha/tts", response_class=Response,
+         responses={200: {"content": {"audio/wav": {}}, "description": "Weekly Parasha summary as Hebrew WAV."}})
+async def get_parasha_tts():
+    """Return the weekly Parasha summary as browser-playable WAV."""
+    summary_data, source_pcm, esp32_pcm = await get_or_generate_parasha_pcm()
+    return Response(
+        content=pcm_to_wav(source_pcm), media_type="audio/wav",
+        headers={"Content-Disposition": 'inline; filename="weekly_parasha_summary.wav"',
+                 "Cache-Control": "no-store", "X-Audio-Model": GEMINI_MODEL,
+                 "X-Audio-Voice": GEMINI_VOICE,
+                 "X-Parasha-Name": str(summary_data.get("parasha_en", "")),
+                 "X-Parasha-Summary-Characters": str(summary_data.get("char_count", ""))},
+    )
+
+
+@app.get("/parasha/tts/esp32", response_class=Response,
+         responses={200: {"content": {"application/octet-stream": {}},
+                         "description": "Headerless 16kHz mono unsigned 8-bit PCM for ESP32 DAC."}})
+async def get_parasha_tts_esp32():
+    """Return the weekly Parasha summary as ESP32-compatible raw PCM."""
+    summary_data, source_pcm, esp32_pcm = await get_or_generate_parasha_pcm()
+    return Response(
+        content=esp32_pcm, media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="weekly_parasha_summary_16000_mono_u8.pcm"',
+                 "Cache-Control": "no-store", "X-Audio-Model": GEMINI_MODEL,
+                 "X-Audio-Voice": GEMINI_VOICE,
+                 "X-Audio-Format": "PCM unsigned 8-bit mono 16000 Hz raw",
+                 "X-Audio-Sample-Count": str(len(esp32_pcm)),
+                 "X-Audio-Duration-Seconds": f"{len(esp32_pcm) / 16000.0:.3f}",
+                 "X-Parasha-Summary-Characters": str(summary_data.get("char_count", ""))},
+    )
 
 
 # ---------------------------
