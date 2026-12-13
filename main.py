@@ -2849,7 +2849,7 @@ Return a JSON object with these fields:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 GEMINI_REQUEST_URL,
                 headers=headers,
