@@ -2871,6 +2871,9 @@ async def v20_scan_calendar_requests(
     now = datetime.now(tz)
     scan_end = now + timedelta(days=V20_CALENDAR_SCAN_DAYS)
     events = await _google_list_calendar_events(now, scan_end)
+    # V20 policy: all-day events are invisible to the request scanner.
+    # Exclude them before counting, title matching, scheduling, or reporting.
+    events = [event for event in events if not event.get("all_day", False)]
 
     matched = []
     skipped = []
