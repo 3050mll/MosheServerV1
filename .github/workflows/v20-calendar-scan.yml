@@ -1,1 +1,45 @@
 
+
+name: V20 Google Calendar Scanner
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  scan-calendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Validate configuration
+        env:
+          SERVER_URL: ${{ secrets.V20_SERVER_URL }}
+          DEVICE_TOKEN: ${{ secrets.V20_DEVICE_TOKEN }}
+        run: |
+          test -n "$SERVER_URL" || {
+            echo "Missing V20_SERVER_URL secret"
+            exit 1
+          }
+          test -n "$DEVICE_TOKEN" || {
+            echo "Missing V20_DEVICE_TOKEN secret"
+            exit 1
+          }
+
+      - name: Scan Google Calendar
+        env:
+          SERVER_URL: ${{ secrets.V20_SERVER_URL }}
+          DEVICE_TOKEN: ${{ secrets.V20_DEVICE_TOKEN }}
+        run: |
+          curl --silent --show-error --fail-with-body \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 30 \
+            --retry-max-time 300 \
+            --connect-timeout 20 \
+            --max-time 180 \
+            -X POST \
+            "${SERVER_URL%/}/v20/calendar/scan?dry_run=false" \
+            -H "X-V20-Device-Token: ${DEVICE_TOKEN}" \
+            -H "Accept: application/json"
