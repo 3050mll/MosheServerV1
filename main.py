@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import html as html_lib
 import io
+import json
 import math
 import os
 import re
@@ -65,6 +66,14 @@ GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_TEXT_URL = (
     "https://generativelanguage.googleapis.com/v1beta/"
     f"models/{GEMINI_TEXT_MODEL}:generateContent"
+)
+
+# Dedicated model for understanding V20 Calendar requests.
+# This is intentionally separate from Parasha text generation and TTS.
+GEMINI_REQUEST_MODEL = os.getenv("GEMINI_REQUEST_MODEL", "gemini-3.8-flash")
+GEMINI_REQUEST_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{GEMINI_REQUEST_MODEL}:generateContent"
 )
 SEFARIA_CALENDAR_URL = "https://www.sefaria.org/api/calendars"
 SEFARIA_TEXTS_V3_URL = "https://www.sefaria.org/api/v3/texts"
@@ -2656,6 +2665,41 @@ def _v20_get_task_sync(task_id: UUID) -> Optional[dict]:
         raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
 
 
+def _v20_save_analysis_sync(task_id: UUID, analysis: dict, new_status: str) -> Optional[dict]:
+    """Persist Gemini's structured analysis without overwriting Calendar metadata."""
+    if new_status not in {"pending", "needs_confirmation"}:
+        raise HTTPException(status_code=400, detail="Invalid analysis status.")
+
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE tasks
+                    SET parsed_action =
+                        COALESCE(parsed_action, '{}'::jsonb)
+                        || jsonb_build_object('analysis', %s::jsonb),
+                        status = %s,
+                        updated_at = NOW()
+                    WHERE task_id = %s
+                    RETURNING *
+                    """,
+                    (json.dumps(analysis, ensure_ascii=False), new_status, task_id),
+                )
+                row = cursor.fetchone()
+                return _v20_task_row_to_dict(cursor, row) if row else None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "task_analysis_persistence_failed",
+                "type": type(exc).__name__,
+            },
+        ) from exc
+
+
 def _v20_patch_task_sync(task_id: UUID, changes: dict) -> Optional[dict]:
     allowed = {
         "status", "audio_filename", "audio_format", "audio_size_bytes",
@@ -2722,6 +2766,168 @@ async def v20_get_task(task_id: UUID):
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return result
+
+
+@app.post("/v20/tasks/{task_id}/analyze", dependencies=[Depends(require_v20_device_token)])
+async def v20_analyze_task(task_id: UUID):
+    """Analyze a Calendar request using Gemini; planning only, with no execution or TTS."""
+    task = await asyncio.to_thread(_v20_get_task_sync, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+
+    if task.get("status") not in {"pending", "needs_confirmation"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task cannot be analyzed in status '{task.get('status')}'.",
+        )
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured.")
+
+    event_start = task.get("event_start_at")
+    scheduled = task.get("scheduled_at")
+    event_start_text = event_start.isoformat() if event_start else None
+    scheduled_text = scheduled.isoformat() if scheduled else None
+
+    prompt = f"""You are the request-understanding and planning engine of Shabbat Voice V20.
+
+Analyze the user's Hebrew or multilingual instruction. Do not execute anything and do not generate audio.
+Return one valid JSON object only.
+
+USER INSTRUCTION:
+{task['instruction']}
+
+CALENDAR EVENT START:
+{event_start_text}
+
+SCHEDULED EXECUTION TIME:
+{scheduled_text}
+
+TIMEZONE:
+{task.get('timezone', 'Asia/Jerusalem')}
+
+IMPORTANT RULES:
+1. Understand natural language; do not restrict requests to a fixed command list.
+2. Identify existing server services, content generation, or combinations of services that may be needed.
+3. Do not invent services, APIs, capabilities, or successful actions.
+4. Do not change the scheduled execution time.
+5. If the requested time conflicts with Calendar event time, or timing is ambiguous, set clarification_needed=true.
+6. Routine, clear, low-risk requests may be planned without confirmation.
+7. Critical, destructive, costly, privacy-sensitive, or external actions require_confirmation=true.
+8. If information is missing, ask one short, specific clarification question.
+9. This stage only creates a plan. No service may be called here.
+
+Return a JSON object with these fields:
+{{
+  "intent": "short descriptive intent",
+  "language": "he",
+  "user_instruction_summary": "short summary",
+  "parameters": {{}},
+  "required_services": [],
+  "execution_plan": [
+    {{"step": 1, "action": "planned step description", "service": "service name or content_generation"}}
+  ],
+  "requires_confirmation": false,
+  "clarification_needed": false,
+  "clarification_question": null,
+  "safety_reason": null
+}}
+"""
+
+    request_body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    }
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            response = await client.post(
+                GEMINI_REQUEST_URL,
+                headers=headers,
+                json=request_body,
+            )
+            response.raise_for_status()
+            gemini_data = response.json()
+
+        candidates = gemini_data.get("candidates", [])
+        if not candidates:
+            raise ValueError("Gemini returned no candidates.")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        response_text = "".join(part.get("text", "") for part in parts).strip()
+        if not response_text:
+            raise ValueError("Gemini returned an empty response.")
+
+        analysis = json.loads(response_text)
+        required_fields = {
+            "intent", "language", "user_instruction_summary", "parameters",
+            "required_services", "execution_plan", "requires_confirmation",
+            "clarification_needed",
+        }
+        if not isinstance(analysis, dict) or not required_fields.issubset(analysis):
+            raise ValueError("Gemini response is missing required fields.")
+        if not isinstance(analysis["parameters"], dict):
+            raise ValueError("Invalid parameters object.")
+        if not isinstance(analysis["required_services"], list):
+            raise ValueError("Invalid required_services list.")
+        if not isinstance(analysis["execution_plan"], list):
+            raise ValueError("Invalid execution_plan list.")
+        if not isinstance(analysis["requires_confirmation"], bool):
+            raise ValueError("Invalid requires_confirmation value.")
+        if not isinstance(analysis["clarification_needed"], bool):
+            raise ValueError("Invalid clarification_needed value.")
+
+        # Calendar timestamps remain authoritative; Gemini cannot alter them.
+        analysis["calendar_context"] = {
+            "event_start_at": event_start_text,
+            "scheduled_at": scheduled_text,
+            "timezone": task.get("timezone", "Asia/Jerusalem"),
+        }
+        needs_confirmation = (
+            analysis["requires_confirmation"] or analysis["clarification_needed"]
+        )
+        new_status = "needs_confirmation" if needs_confirmation else "pending"
+
+        saved_task = await asyncio.to_thread(
+            _v20_save_analysis_sync, task_id, analysis, new_status
+        )
+        if saved_task is None:
+            raise HTTPException(status_code=404, detail="Task not found.")
+
+        return {
+            "status": "ok",
+            "model": GEMINI_REQUEST_MODEL,
+            "task_id": str(task_id),
+            "task_status": new_status,
+            "analysis": analysis,
+            "execution_performed": False,
+            "audio_generated": False,
+        }
+
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="Gemini request timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "gemini_request_failed", "http_status": exc.response.status_code},
+        ) from exc
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "gemini_invalid_response", "message": str(exc)},
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Could not communicate with Gemini.") from exc
 
 
 @app.patch("/v20/tasks/{task_id}", dependencies=[Depends(require_v20_device_token)])
