@@ -3182,9 +3182,31 @@ async def v20_execute_task(task_id: UUID):
     params = analysis.get("parameters") or {}
     if params.get("read_aloud") is not True:
         raise HTTPException(status_code=422, detail="The current executor requires read_aloud=true.")
+    # Gemini may use a semantic placeholder for the user's configured location.
+    # Resolve only known aliases to the server's fixed LOCATION; never accept
+    # an arbitrary model-supplied city in this first executor release.
     location = params.get("location", "default")
-    if location not in (None, "default", LOCATION["name"], "Petah Tikva", "פתח תקווה"):
-        raise HTTPException(status_code=422, detail="The first executor version only supports the configured default location.")
+    normalized_location = str(location or "default").strip().casefold().replace("_", " ")
+    allowed_default_location_aliases = {
+        "default",
+        "default user location",
+        "user default location",
+        LOCATION["name"].casefold(),
+        "petah tikva",
+        "פתח תקווה",
+    }
+    if normalized_location not in allowed_default_location_aliases:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "unsupported_location",
+                "message": "The first executor version only supports the configured default location.",
+                "configured_location": LOCATION["name"],
+                "received_location": location,
+            },
+        )
+    # All accepted aliases resolve to the server-configured location.
+    location = LOCATION["name"]
     try:
         target_date = date.fromisoformat(str(params.get("date", "")))
     except ValueError as exc:
