@@ -3165,7 +3165,19 @@ async def v20_execute_task(task_id: UUID):
     if analysis.get("intent") != "get_weather_forecast_and_read_aloud":
         raise HTTPException(status_code=422, detail="This executor version supports only date-specific weather forecasts read aloud.")
     services = analysis.get("required_services") or []
-    if not isinstance(services, list) or set(services) != V20_EXECUTABLE_SERVICES:
+    # Gemini may describe the same approved services using short names
+    # ("weather", "tts") or the server's canonical names
+    # ("weather_service", "tts_service"). Normalize aliases before allowlist validation.
+    service_aliases = {
+        "weather": "weather_service",
+        "weather_service": "weather_service",
+        "tts": "tts_service",
+        "tts_service": "tts_service",
+    }
+    if not isinstance(services, list) or not all(isinstance(item, str) for item in services):
+        raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "allowed_services": sorted(V20_EXECUTABLE_SERVICES)})
+    normalized_services = {service_aliases.get(item.strip().lower()) for item in services}
+    if None in normalized_services or normalized_services != V20_EXECUTABLE_SERVICES:
         raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "allowed_services": sorted(V20_EXECUTABLE_SERVICES)})
     params = analysis.get("parameters") or {}
     if params.get("read_aloud") is not True:
