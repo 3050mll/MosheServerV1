@@ -1,2 +1,3 @@
 fastapi[all]
 httpx>=0.27,<1
+psycopg[binary]
