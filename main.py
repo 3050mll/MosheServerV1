@@ -20,6 +20,10 @@ import wave
 from urllib.parse import urlencode, quote
 from datetime import date, datetime, timedelta
 from typing import Optional
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+from psycopg.types.json import Jsonb
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -2516,3 +2520,209 @@ async def v20_database_connectivity_test():
     """Temporarily verify Neon connectivity; protected by the existing device token."""
     return await asyncio.to_thread(_check_neon_database_sync)
 
+
+
+# ---------------------------
+# V20 TASK API (initial database-backed task management)
+# ---------------------------
+
+V20_TASK_STATUSES = {
+    "pending", "preparing", "ready", "downloaded", "completed",
+    "failed", "needs_confirmation", "cancelled",
+}
+
+
+async def require_v20_device_token(
+    x_v20_device_token: Optional[str] = Header(default=None, alias="X-V20-Device-Token"),
+):
+    """Protect V20 device/task APIs with a dedicated token, separate from Calendar OAuth/token."""
+    expected = os.getenv("V20_DEVICE_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="V20 API is not enabled. Set V20_DEVICE_TOKEN in Render Environment.",
+        )
+    if not x_v20_device_token or not hmac.compare_digest(x_v20_device_token, expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-V20-Device-Token header.")
+
+
+class V20TaskCreate(BaseModel):
+    calendar_id: str = Field(default="primary", min_length=1, max_length=512)
+    calendar_event_id: str = Field(min_length=1, max_length=1024)
+    instruction: str = Field(min_length=1, max_length=12000)
+    event_start_at: Optional[datetime] = None
+    scheduled_at: datetime
+    timezone: str = Field(default="Asia/Jerusalem", min_length=1, max_length=100)
+    parsed_action: Optional[dict] = None
+
+
+class V20TaskPatch(BaseModel):
+    status: Optional[str] = None
+    audio_filename: Optional[str] = Field(default=None, max_length=1024)
+    audio_format: Optional[str] = Field(default=None, max_length=100)
+    audio_size_bytes: Optional[int] = Field(default=None, ge=0)
+    audio_sha256: Optional[str] = Field(default=None, max_length=128)
+    duration_seconds: Optional[float] = Field(default=None, ge=0)
+    downloaded_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    last_error: Optional[str] = Field(default=None, max_length=4000)
+
+
+def _v20_task_row_to_dict(cursor, row) -> dict:
+    return {column.name: value for column, value in zip(cursor.description, row)}
+
+
+def _v20_db_connect():
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured.")
+    return psycopg.connect(database_url, connect_timeout=8)
+
+
+def _v20_create_task_sync(payload: dict) -> dict:
+    try:
+        # Validate the requested IANA timezone before storing it.
+        ZoneInfo(payload["timezone"])
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO tasks (
+                        calendar_id, calendar_event_id, instruction,
+                        event_start_at, scheduled_at, timezone, parsed_action, status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                    ON CONFLICT (calendar_event_id) DO NOTHING
+                    RETURNING *
+                    """,
+                    (
+                        payload["calendar_id"], payload["calendar_event_id"],
+                        payload["instruction"], payload.get("event_start_at"),
+                        payload["scheduled_at"], payload["timezone"],
+                        Jsonb(payload["parsed_action"]) if payload.get("parsed_action") is not None else None,
+                    ),
+                )
+                row = cursor.fetchone()
+                created = row is not None
+                if row is None:
+                    cursor.execute(
+                        "SELECT * FROM tasks WHERE calendar_event_id = %s",
+                        (payload["calendar_event_id"],),
+                    )
+                    row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("Task insert conflict occurred but existing task was not found.")
+                result = _v20_task_row_to_dict(cursor, row)
+                result["created"] = created
+                return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid timezone. Use an IANA timezone such as Asia/Jerusalem.") from exc
+        raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_list_tasks_sync(status: Optional[str], limit: int, offset: int) -> list:
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                if status:
+                    cursor.execute(
+                        "SELECT * FROM tasks WHERE status = %s ORDER BY scheduled_at ASC LIMIT %s OFFSET %s",
+                        (status, limit, offset),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT * FROM tasks ORDER BY scheduled_at ASC LIMIT %s OFFSET %s",
+                        (limit, offset),
+                    )
+                return [_v20_task_row_to_dict(cursor, row) for row in cursor.fetchall()]
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_get_task_sync(task_id: UUID) -> Optional[dict]:
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM tasks WHERE task_id = %s", (task_id,))
+                row = cursor.fetchone()
+                return _v20_task_row_to_dict(cursor, row) if row else None
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_patch_task_sync(task_id: UUID, changes: dict) -> Optional[dict]:
+    allowed = {
+        "status", "audio_filename", "audio_format", "audio_size_bytes",
+        "audio_sha256", "duration_seconds", "downloaded_at", "completed_at", "last_error",
+    }
+    changes = {key: value for key, value in changes.items() if key in allowed}
+    if "status" in changes and changes["status"] not in V20_TASK_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid task status.")
+    if not changes:
+        raise HTTPException(status_code=400, detail="No supported task fields were supplied.")
+
+    # Column names come only from the fixed allow-list above; values remain parameterized.
+    assignments = [f"{column} = %s" for column in changes]
+    values = list(changes.values())
+    if changes.get("status") == "downloaded" and "downloaded_at" not in changes:
+        assignments.append("downloaded_at = COALESCE(downloaded_at, NOW())")
+    if changes.get("status") == "completed" and "completed_at" not in changes:
+        assignments.append("completed_at = COALESCE(completed_at, NOW())")
+    assignments.append("updated_at = NOW()")
+    values.append(task_id)
+    sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE task_id = %s RETURNING *"
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(sql, values)
+                row = cursor.fetchone()
+                return _v20_task_row_to_dict(cursor, row) if row else None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
+
+
+@app.get("/v20/health", dependencies=[Depends(require_v20_device_token)])
+async def v20_health():
+    """Check V20 API and database availability."""
+    result = await asyncio.to_thread(_check_neon_database_sync)
+    return {"status": "ok", "v20": "ready", "database": result}
+
+
+@app.post("/v20/tasks", dependencies=[Depends(require_v20_device_token)])
+async def v20_create_task(payload: V20TaskCreate):
+    """Create a Calendar-derived task; repeated event IDs return the existing task."""
+    result = await asyncio.to_thread(_v20_create_task_sync, payload.model_dump())
+    return result
+
+
+@app.get("/v20/tasks", dependencies=[Depends(require_v20_device_token)])
+async def v20_list_tasks(
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    """List tasks, optionally filtered by status."""
+    if status is not None and status not in V20_TASK_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid task status.")
+    items = await asyncio.to_thread(_v20_list_tasks_sync, status, limit, offset)
+    return {"count": len(items), "limit": limit, "offset": offset, "tasks": items}
+
+
+@app.get("/v20/tasks/{task_id}", dependencies=[Depends(require_v20_device_token)])
+async def v20_get_task(task_id: UUID):
+    result = await asyncio.to_thread(_v20_get_task_sync, task_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return result
+
+
+@app.patch("/v20/tasks/{task_id}", dependencies=[Depends(require_v20_device_token)])
+async def v20_update_task(task_id: UUID, payload: V20TaskPatch):
+    result = await asyncio.to_thread(_v20_patch_task_sync, task_id, payload.model_dump(exclude_unset=True))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return result
