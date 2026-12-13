@@ -2948,18 +2948,39 @@ V20_LOCAL_TZ = ZoneInfo("Asia/Jerusalem")
 
 
 def _v20_parse_title_datetime(title: str, event_date: date, now: datetime) -> tuple[Optional[datetime], str]:
-    """Resolve an explicit Hebrew-title date/time according to the agreed V20 precedence rules.
+    """Parse explicit date/time hints in a Hebrew Calendar request title.
 
-    A future explicit date+time in the title wins. A time-only expression is
-    interpreted on the Calendar event date. If that candidate is already in
-    the past, the Calendar event start remains authoritative.
+    Supported time forms include 08:30, בשעה 8, ב-8:00, and
+    בשעה 8 בערב / בשעה 8 בבוקר. Ambiguous bare numbers are not treated as times.
     """
     local_now = now.astimezone(V20_LOCAL_TZ)
+    normalized = title.strip()
 
-    time_match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", title)
-    if not time_match:
+    # Find an explicit clock time first (24-hour notation).
+    time_match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", normalized)
+    hour = minute = None
+    if time_match:
+        hour, minute = int(time_match.group(1)), int(time_match.group(2))
+    else:
+        # Hebrew 12-hour forms: "בשעה 8", "ב-8 בערב", "בשעה 8 בבוקר".
+        hebrew_time = re.search(
+            r"(?:בשעה\s*|\bב[- ]\s*)(\d{1,2})(?:\s*)(בבוקר|בבקר|בצהריים|אחה\"צ|אחר\s*הצהריים|בערב|בלילה)?",
+            normalized,
+        )
+        if hebrew_time:
+            raw_hour = int(hebrew_time.group(1))
+            period = (hebrew_time.group(2) or "").replace(" ", "")
+            if 1 <= raw_hour <= 12:
+                hour = raw_hour
+                minute = 0
+                if period in ("בערב", "בלילה", "אחה\"צ", "בצהריים", "אחרהצהריים"):
+                    if hour != 12:
+                        hour += 12
+                elif period in ("בבוקר", "בבקר") and hour == 12:
+                    hour = 0
+
+    if hour is None:
         return None, "no_explicit_time"
-    hour, minute = int(time_match.group(1)), int(time_match.group(2))
 
     # Explicit full dates: DD/MM/YYYY, DD.MM.YYYY, DD-MM-YYYY, or YYYY-MM-DD.
     parsed_date = None
@@ -2968,64 +2989,83 @@ def _v20_parse_title_datetime(title: str, event_date: date, now: datetime) -> tu
         r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)",
     ]
     for index, pattern in enumerate(date_patterns):
-        match = re.search(pattern, title)
+        match = re.search(pattern, normalized)
         if not match:
             continue
         try:
             if index == 0:
                 day, month, year = map(int, match.groups())
-                parsed_date = date(year, month, day)
             else:
                 year, month, day = map(int, match.groups())
-                parsed_date = date(year, month, day)
+            parsed_date = date(year, month, day)
         except ValueError:
-            parsed_date = None
-        if parsed_date:
-            break
+            return None, "invalid_explicit_date"
+        break
 
-    # Common relative Hebrew dates are unambiguous and useful in calendar titles.
     if parsed_date is None:
-        if re.search(r"מחרתיים", title):
+        if re.search(r"מחרתיים", normalized):
             parsed_date = local_now.date() + timedelta(days=2)
-        elif re.search(r"מחר", title):
+        elif re.search(r"מחר", normalized):
             parsed_date = local_now.date() + timedelta(days=1)
-        elif re.search(r"היום", title):
+        elif re.search(r"היום", normalized):
             parsed_date = local_now.date()
 
-    if parsed_date is not None and parsed_date > local_now.date():
-        candidate = datetime(
-            parsed_date.year, parsed_date.month, parsed_date.day,
-            hour, minute, tzinfo=V20_LOCAL_TZ,
-        )
-        if candidate > local_now:
-            return candidate, "title_future_date_and_time"
-        return None, "title_datetime_not_future"
-
-    # A time without a future title date is applied to the event's own date.
+    target_date = parsed_date or event_date
     candidate = datetime(
-        event_date.year, event_date.month, event_date.day,
+        target_date.year, target_date.month, target_date.day,
         hour, minute, tzinfo=V20_LOCAL_TZ,
     )
-    if candidate > local_now:
-        return candidate, "title_time_on_event_date"
-    return None, "title_time_not_future"
+
+    if candidate <= local_now:
+        return candidate, "title_datetime_not_future"
+    if parsed_date is not None and parsed_date != event_date:
+        return candidate, "title_date_conflicts_with_calendar"
+    return candidate, "title_explicit_time"
 
 
 def _v20_resolve_schedule(event: dict, now: datetime) -> tuple[Optional[datetime], str, str]:
-    """Return (scheduled_at, reason, status) for a matching Calendar event."""
+    """Return (scheduled_at, reason, status); conflicts are never auto-executed."""
     event_date = date.fromisoformat(event["date"])
-    title_candidate, reason = _v20_parse_title_datetime(event["title"], event_date, now)
-    if title_candidate is not None:
-        return title_candidate, reason, "pending"
-
     event_start_text = event.get("start_at")
-    if not event_start_text:
-        # All-day Calendar events have no event time. Do not invent one.
-        return None, "all_day_event_without_title_time", "needs_confirmation"
+    event_start = _calendar_parse_datetime(event_start_text) if event_start_text else None
 
-    event_start = _calendar_parse_datetime(event_start_text)
-    status = "pending" if event_start > now.astimezone(V20_LOCAL_TZ) else "needs_confirmation"
-    return event_start, f"calendar_event_time_used:{reason}", status
+    title_candidate, reason = _v20_parse_title_datetime(event["title"], event_date, now)
+
+    # No explicit time in the title: Calendar's event start is the sole schedule.
+    if reason == "no_explicit_time":
+        if event_start is None:
+            return None, "all_day_event_without_title_time", "needs_confirmation"
+        if event_start <= now.astimezone(V20_LOCAL_TZ):
+            return event_start, "calendar_event_time_already_passed", "needs_confirmation"
+        return event_start, "calendar_event_time_used", "pending"
+
+    # An invalid or already-passed title time must not silently fall back to a
+    # different Calendar time and accidentally trigger an unintended action.
+    if title_candidate is None or reason in ("invalid_explicit_date",):
+        if event_start is None:
+            return None, reason, "needs_confirmation"
+        return event_start, reason, "needs_confirmation"
+
+    if reason == "title_datetime_not_future":
+        if event_start is None:
+            return title_candidate, reason, "needs_confirmation"
+        return event_start, reason, "needs_confirmation"
+
+    if reason == "title_date_conflicts_with_calendar":
+        return (event_start or title_candidate), reason, "needs_confirmation"
+
+    # If both sources specify a time, require an exact minute match. Even a
+    # small difference is surfaced for confirmation instead of being guessed.
+    if event_start is not None:
+        same_minute = (
+            event_start.date() == title_candidate.date()
+            and event_start.hour == title_candidate.hour
+            and event_start.minute == title_candidate.minute
+        )
+        if not same_minute:
+            return event_start, "title_time_conflicts_with_calendar", "needs_confirmation"
+
+    return title_candidate, reason, "pending"
 
 
 def _v20_store_scanned_task_sync(task: dict) -> tuple[dict, bool]:
