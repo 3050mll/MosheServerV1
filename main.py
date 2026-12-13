@@ -898,6 +898,93 @@ async def get_weather():
     return await fetch_weather_forecast()
 
 
+async def fetch_weather_for_date(target_date: date) -> dict:
+    """Fetch one exact forecast date from WeatherAPI for the configured location."""
+    today = datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+    if target_date < today:
+        raise HTTPException(status_code=400, detail="A forecast cannot be requested for a past date.")
+
+    api_key = os.getenv("WEATHERAPI_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="WEATHERAPI_KEY is missing in Render Environment.")
+
+    params = {
+        "key": api_key,
+        "q": f"{LOCATION['latitude']},{LOCATION['longitude']}",
+        "dt": target_date.isoformat(),
+        "aqi": "no",
+        "alerts": "no",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            response = await client.get(WEATHERAPI_URL, params=params)
+        if response.is_error:
+            provider_error = _weatherapi_error_payload(response)
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "source": "WeatherAPI.com",
+                    "upstream_status": response.status_code,
+                    "provider_error": provider_error,
+                    "requested_date": target_date.isoformat(),
+                    "hint": "Check that the WeatherAPI plan supports forecasts for the requested date.",
+                },
+            )
+        payload = response.json()
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="WeatherAPI date forecast request timed out.") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Could not retrieve the requested date forecast.") from exc
+
+    items = ((payload.get("forecast") or {}).get("forecastday") or [])
+    item = next((x for x in items if x.get("date") == target_date.isoformat()), None)
+    if not item:
+        raise HTTPException(
+            status_code=502,
+            detail={"source": "WeatherAPI.com", "message": "The requested date was not present in the forecast response.", "requested_date": target_date.isoformat()},
+        )
+    try:
+        day_data = item["day"]
+        condition = day_data.get("condition") or {}
+        code = int(condition.get("code", -1))
+        minimum = int(round(float(day_data["mintemp_c"])))
+        maximum = int(round(float(day_data["maxtemp_c"])))
+        rain = day_data.get("daily_chance_of_rain")
+        rain = int(rain) if rain is not None else None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="WeatherAPI returned incomplete fields for the requested date.") from exc
+
+    return {
+        "status": "ok",
+        "location": LOCATION["name"],
+        "timezone": LOCATION["timezone"],
+        "date": target_date.isoformat(),
+        "date_hebrew": hebrew_date_phrase(target_date),
+        "temperature_min_c": minimum,
+        "temperature_max_c": maximum,
+        "weather_condition_code": code,
+        "description_he": WEATHERAPI_HEBREW.get(code, "תנאי מזג אוויר משתנים"),
+        "description_original": condition.get("text"),
+        "precipitation_probability_max_percent": rain,
+        "source": "WeatherAPI.com",
+    }
+
+
+def build_weather_date_message(forecast: dict) -> str:
+    """Build a concise Hebrew spoken forecast for one exact date."""
+    parts = [
+        f"תחזית מזג האוויר ב{forecast['location']} ל{forecast['date_hebrew']}: {forecast['description_he']}.",
+        f"הטמפרטורה המינימלית הצפויה היא {forecast['temperature_min_c']} מעלות, והמקסימלית {forecast['temperature_max_c']} מעלות.",
+    ]
+    rain = forecast.get("precipitation_probability_max_percent")
+    if rain is not None:
+        parts.append(f"סיכוי הגשם הוא עד {rain} אחוזים.")
+    parts.append("נתוני התחזית באדיבות WeatherAPI.com. התחזית עשויה להתעדכן. יום נעים!")
+    return " ".join(parts)
+
+
 @app.get("/weather/message")
 async def get_weather_message():
     """Return the Hebrew text that will be spoken for the 3-day forecast."""
@@ -2936,6 +3023,217 @@ async def v20_update_task(task_id: UUID, payload: V20TaskPatch):
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return result
+
+
+# ---------------------------
+# V20 TASK EXECUTOR - first supported workflow: date-specific weather + TTS
+# ---------------------------
+
+V20_EXECUTABLE_SERVICES = {"weather_service", "tts_service"}
+V20_ESP32_AUDIO_FORMAT = "PCM unsigned 8-bit, mono, 16000 Hz, raw"
+
+
+def _v20_claim_task_for_execution_sync(task_id: UUID) -> Optional[dict]:
+    """Atomically claim a pending task so two requests cannot execute it concurrently."""
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'preparing', last_error = NULL, updated_at = NOW()
+                    WHERE task_id = %s AND status = 'pending'
+                    RETURNING *
+                    """,
+                    (task_id,),
+                )
+                row = cursor.fetchone()
+                return _v20_task_row_to_dict(cursor, row) if row else None
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_claim_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_store_task_audio_sync(task_id: UUID, pcm_u8: bytes, duration: float) -> dict:
+    """Persist audio separately from tasks so ordinary task reads never return a large BYTEA."""
+    digest = hashlib.sha256(pcm_u8).hexdigest()
+    filename = f"v20_{task_id}_16000_mono_u8.pcm"
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS task_audio (
+                        task_id UUID PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+                        audio_data BYTEA NOT NULL,
+                        audio_format VARCHAR(100) NOT NULL,
+                        audio_size_bytes BIGINT NOT NULL,
+                        audio_sha256 VARCHAR(64) NOT NULL,
+                        duration_seconds DOUBLE PRECISION NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO task_audio
+                        (task_id, audio_data, audio_format, audio_size_bytes, audio_sha256, duration_seconds)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (task_id) DO UPDATE SET
+                        audio_data = EXCLUDED.audio_data,
+                        audio_format = EXCLUDED.audio_format,
+                        audio_size_bytes = EXCLUDED.audio_size_bytes,
+                        audio_sha256 = EXCLUDED.audio_sha256,
+                        duration_seconds = EXCLUDED.duration_seconds,
+                        created_at = NOW()
+                    """,
+                    (task_id, pcm_u8, V20_ESP32_AUDIO_FORMAT, len(pcm_u8), digest, duration),
+                )
+                cursor.execute(
+                    """
+                    UPDATE tasks SET
+                        status = 'ready', audio_filename = %s, audio_format = %s,
+                        audio_size_bytes = %s, audio_sha256 = %s, duration_seconds = %s,
+                        last_error = NULL, updated_at = NOW()
+                    WHERE task_id = %s RETURNING task_id
+                    """,
+                    (filename, V20_ESP32_AUDIO_FORMAT, len(pcm_u8), digest, duration, task_id),
+                )
+                if cursor.fetchone() is None:
+                    raise RuntimeError("Task disappeared while saving audio.")
+        return {
+            "audio_filename": filename,
+            "audio_format": V20_ESP32_AUDIO_FORMAT,
+            "audio_size_bytes": len(pcm_u8),
+            "audio_sha256": digest,
+            "duration_seconds": round(duration, 3),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_audio_persistence_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_mark_task_failed_sync(task_id: UUID, message: str) -> None:
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE tasks SET status = 'failed', last_error = %s, updated_at = NOW() WHERE task_id = %s",
+                    (message[:4000], task_id),
+                )
+    except Exception:
+        # Preserve the original execution error; database failure is reflected by the API response.
+        pass
+
+
+def _v20_get_task_audio_sync(task_id: UUID) -> Optional[tuple[bytes, dict]]:
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT audio_data, audio_format, audio_size_bytes, audio_sha256, duration_seconds FROM task_audio WHERE task_id = %s",
+                    (task_id,),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                return bytes(row[0]), {
+                    "audio_format": row[1], "audio_size_bytes": row[2],
+                    "audio_sha256": row[3], "duration_seconds": row[4],
+                }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_audio_read_failed", "type": type(exc).__name__}) from exc
+
+
+@app.post("/v20/tasks/{task_id}/execute", dependencies=[Depends(require_v20_device_token)])
+async def v20_execute_task(task_id: UUID):
+    """Prepare the task audio now; this endpoint does not play it at scheduled_at."""
+    original = await asyncio.to_thread(_v20_get_task_sync, task_id)
+    if original is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if original.get("status") == "ready":
+        return {"status": "ready", "task_id": str(task_id), "already_prepared": True, "audio_generated": True}
+    if original.get("status") != "pending":
+        raise HTTPException(status_code=409, detail=f"Task cannot be executed from status '{original.get('status')}'.")
+
+    parsed = original.get("parsed_action") or {}
+    analysis = parsed.get("analysis") if isinstance(parsed, dict) else None
+    if not isinstance(analysis, dict):
+        raise HTTPException(status_code=409, detail="Task has no saved Gemini analysis. Run /analyze first.")
+    if analysis.get("requires_confirmation") or analysis.get("clarification_needed"):
+        raise HTTPException(status_code=409, detail="Task requires confirmation or clarification before execution.")
+
+    # First executor release is intentionally narrow: only the tested weather + speech workflow.
+    if analysis.get("intent") != "get_weather_forecast_and_read_aloud":
+        raise HTTPException(status_code=422, detail="This executor version supports only date-specific weather forecasts read aloud.")
+    services = analysis.get("required_services") or []
+    if not isinstance(services, list) or set(services) != V20_EXECUTABLE_SERVICES:
+        raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "allowed_services": sorted(V20_EXECUTABLE_SERVICES)})
+    params = analysis.get("parameters") or {}
+    if params.get("read_aloud") is not True:
+        raise HTTPException(status_code=422, detail="The current executor requires read_aloud=true.")
+    location = params.get("location", "default")
+    if location not in (None, "default", LOCATION["name"], "Petah Tikva", "פתח תקווה"):
+        raise HTTPException(status_code=422, detail="The first executor version only supports the configured default location.")
+    try:
+        target_date = date.fromisoformat(str(params.get("date", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Gemini analysis must include parameters.date in YYYY-MM-DD format.") from exc
+
+    claimed = await asyncio.to_thread(_v20_claim_task_for_execution_sync, task_id)
+    if claimed is None:
+        latest = await asyncio.to_thread(_v20_get_task_sync, task_id)
+        raise HTTPException(status_code=409, detail=f"Task was already claimed or changed status to '{latest.get('status') if latest else 'missing'}'.")
+
+    try:
+        forecast = await fetch_weather_for_date(target_date)
+        spoken_text = build_weather_date_message(forecast)
+        source_pcm = await generate_gemini_pcm(spoken_text, timeout_seconds=120.0)
+        esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
+        duration = len(esp32_pcm) / 16000.0
+        audio_info = await asyncio.to_thread(_v20_store_task_audio_sync, task_id, esp32_pcm, duration)
+        return {
+            "status": "ready",
+            "task_id": str(task_id),
+            "intent": analysis.get("intent"),
+            "forecast": forecast,
+            "spoken_text": spoken_text,
+            "audio_generated": True,
+            "audio_stored_in": "Neon PostgreSQL task_audio",
+            "playback_performed": False,
+            "scheduled_at": claimed.get("scheduled_at").isoformat() if claimed.get("scheduled_at") else None,
+            **audio_info,
+        }
+    except HTTPException as exc:
+        await asyncio.to_thread(_v20_mark_task_failed_sync, task_id, str(exc.detail))
+        raise
+    except Exception as exc:
+        await asyncio.to_thread(_v20_mark_task_failed_sync, task_id, f"{type(exc).__name__}: {str(exc)[:500]}")
+        raise HTTPException(status_code=500, detail={"error": "task_execution_failed", "type": type(exc).__name__}) from exc
+
+
+@app.get("/v20/tasks/{task_id}/audio", dependencies=[Depends(require_v20_device_token)])
+async def v20_download_task_audio(task_id: UUID):
+    """Download prepared ESP32 raw PCM; the task remains ready until the device reports download."""
+    task = await asyncio.to_thread(_v20_get_task_sync, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if task.get("status") not in {"ready", "downloaded"}:
+        raise HTTPException(status_code=409, detail=f"Audio is not ready (task status: {task.get('status')}).")
+    stored = await asyncio.to_thread(_v20_get_task_audio_sync, task_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Audio file not found for this task.")
+    audio_bytes, metadata = stored
+    return Response(
+        content=audio_bytes,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{task.get("audio_filename") or str(task_id) + ".pcm"}"',
+            "Cache-Control": "no-store",
+            "X-Audio-Format": metadata["audio_format"],
+            "X-Audio-SHA256": metadata["audio_sha256"],
+            "X-Audio-Duration-Seconds": str(metadata["duration_seconds"]),
+        },
+    )
+
 
 
 # ---------------------------
