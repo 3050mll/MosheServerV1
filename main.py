@@ -23,6 +23,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import httpx
+import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
@@ -2464,3 +2465,54 @@ async def get_calendar_until_shabbat_tts():
 async def get_calendar_until_shabbat_tts_esp32():
     message, source_pcm, esp32_pcm = await _get_calendar_audio("until_shabbat")
     return Response(content=esp32_pcm, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="google_calendar_until_shabbat_16000_mono_u8.pcm"', "Cache-Control": "no-store", "X-Audio-Format": "PCM unsigned 8-bit mono 16000 Hz"})
+
+# ---------------------------
+# V20 DATABASE CONNECTIVITY CHECK (temporary diagnostic)
+# ---------------------------
+
+def _check_neon_database_sync() -> dict:
+    """Run a minimal PostgreSQL connectivity check without exposing credentials."""
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise HTTPException(
+            status_code=503,
+            detail="DATABASE_URL is not configured in the server environment.",
+        )
+
+    try:
+        # The Neon connection string includes its SSL requirements.
+        with psycopg.connect(database_url, connect_timeout=8) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                result = cursor.fetchone()
+                cursor.execute("SHOW server_version")
+                server_version = cursor.fetchone()[0]
+        if not result or result[0] != 1:
+            raise RuntimeError("Unexpected database test result")
+        return {
+            "status": "connected",
+            "database": "Neon PostgreSQL",
+            "test_query": "SELECT 1",
+            "test_result": result[0],
+            "postgresql_version": server_version,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Do not return the exception text: connection errors can contain
+        # host, username, or other connection details.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "connection_failed",
+                "error_type": type(exc).__name__,
+                "message": "Could not connect to Neon PostgreSQL. Check DATABASE_URL and Neon availability.",
+            },
+        ) from exc
+
+
+@app.get("/v20/db-test", dependencies=[Depends(require_calendar_device_token)])
+async def v20_database_connectivity_test():
+    """Temporarily verify Neon connectivity; protected by the existing device token."""
+    return await asyncio.to_thread(_check_neon_database_sync)
+
