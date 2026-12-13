@@ -35,10 +35,11 @@ app = FastAPI(
     title="Shabbat Voice Server",
     description=(
         "Shabbat information, Petah Tikva weather forecasts, Magen Avraham 72-minute zmanim, "
-        "read-only Google Calendar event readings, weekly Parasha summaries, Hebrew announcements, and Gemini TTS audio. "
+        "read-only Google Calendar event readings, weekly Parasha summaries, Hebrew announcements, Gemini TTS audio, "
+        "and V20 database-backed Calendar request management. "
         "Weather forecasts are supplied by WeatherAPI.com; zmanim and candle-lighting times by Hebcal; Parasha texts by Sefaria."
     ),
-    version="13.1.0",
+    version="20.0.0",
 )
 
 HEBCAL_URL = "https://www.hebcal.com/shabbat"
@@ -2145,10 +2146,12 @@ def _normalize_google_event(event: dict) -> Optional[dict]:
         event_date = start_dt.date()
         time_text = start_dt.strftime("%H:%M")
         all_day = False
+        event_start_at = start_dt
     elif "date" in start:
         event_date = date.fromisoformat(start["date"])
         time_text = None
         all_day = True
+        event_start_at = None
     else:
         return None
     return {
@@ -2159,6 +2162,7 @@ def _normalize_google_event(event: dict) -> Optional[dict]:
         "weekday_he": _hebrew_weekday(event_date),
         "time": time_text,
         "all_day": all_day,
+        "start_at": event_start_at.isoformat() if event_start_at else None,
     }
 
 
@@ -2726,3 +2730,233 @@ async def v20_update_task(task_id: UUID, payload: V20TaskPatch):
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return result
+
+
+# ---------------------------
+# V20 GOOGLE CALENDAR REQUEST SCANNER
+# ---------------------------
+
+V20_CALENDAR_SCAN_DAYS = 7
+V20_CALENDAR_REQUEST_PREFIX = "בקשה:"
+V20_LOCAL_TZ = ZoneInfo("Asia/Jerusalem")
+
+
+def _v20_parse_title_datetime(title: str, event_date: date, now: datetime) -> tuple[Optional[datetime], str]:
+    """Resolve an explicit Hebrew-title date/time according to the agreed V20 precedence rules.
+
+    A future explicit date+time in the title wins. A time-only expression is
+    interpreted on the Calendar event date. If that candidate is already in
+    the past, the Calendar event start remains authoritative.
+    """
+    local_now = now.astimezone(V20_LOCAL_TZ)
+
+    time_match = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", title)
+    if not time_match:
+        return None, "no_explicit_time"
+    hour, minute = int(time_match.group(1)), int(time_match.group(2))
+
+    # Explicit full dates: DD/MM/YYYY, DD.MM.YYYY, DD-MM-YYYY, or YYYY-MM-DD.
+    parsed_date = None
+    date_patterns = [
+        r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)",
+        r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)",
+    ]
+    for index, pattern in enumerate(date_patterns):
+        match = re.search(pattern, title)
+        if not match:
+            continue
+        try:
+            if index == 0:
+                day, month, year = map(int, match.groups())
+                parsed_date = date(year, month, day)
+            else:
+                year, month, day = map(int, match.groups())
+                parsed_date = date(year, month, day)
+        except ValueError:
+            parsed_date = None
+        if parsed_date:
+            break
+
+    # Common relative Hebrew dates are unambiguous and useful in calendar titles.
+    if parsed_date is None:
+        if re.search(r"מחרתיים", title):
+            parsed_date = local_now.date() + timedelta(days=2)
+        elif re.search(r"מחר", title):
+            parsed_date = local_now.date() + timedelta(days=1)
+        elif re.search(r"היום", title):
+            parsed_date = local_now.date()
+
+    if parsed_date is not None and parsed_date > local_now.date():
+        candidate = datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day,
+            hour, minute, tzinfo=V20_LOCAL_TZ,
+        )
+        if candidate > local_now:
+            return candidate, "title_future_date_and_time"
+        return None, "title_datetime_not_future"
+
+    # A time without a future title date is applied to the event's own date.
+    candidate = datetime(
+        event_date.year, event_date.month, event_date.day,
+        hour, minute, tzinfo=V20_LOCAL_TZ,
+    )
+    if candidate > local_now:
+        return candidate, "title_time_on_event_date"
+    return None, "title_time_not_future"
+
+
+def _v20_resolve_schedule(event: dict, now: datetime) -> tuple[Optional[datetime], str, str]:
+    """Return (scheduled_at, reason, status) for a matching Calendar event."""
+    event_date = date.fromisoformat(event["date"])
+    title_candidate, reason = _v20_parse_title_datetime(event["title"], event_date, now)
+    if title_candidate is not None:
+        return title_candidate, reason, "pending"
+
+    event_start_text = event.get("start_at")
+    if not event_start_text:
+        # All-day Calendar events have no event time. Do not invent one.
+        return None, "all_day_event_without_title_time", "needs_confirmation"
+
+    event_start = _calendar_parse_datetime(event_start_text)
+    status = "pending" if event_start > now.astimezone(V20_LOCAL_TZ) else "needs_confirmation"
+    return event_start, f"calendar_event_time_used:{reason}", status
+
+
+def _v20_store_scanned_task_sync(task: dict) -> tuple[dict, bool]:
+    """Insert one scanned event exactly once; return task row and whether newly created."""
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO tasks (
+                        calendar_id, calendar_event_id, instruction,
+                        event_start_at, scheduled_at, timezone, parsed_action, status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (calendar_event_id) DO NOTHING
+                    RETURNING *
+                    """,
+                    (
+                        task["calendar_id"], task["calendar_event_id"], task["instruction"],
+                        task.get("event_start_at"), task["scheduled_at"], task["timezone"],
+                        Jsonb(task["parsed_action"]) if task.get("parsed_action") is not None else None,
+                        task["status"],
+                    ),
+                )
+                row = cursor.fetchone()
+                created = row is not None
+                if row is None:
+                    cursor.execute(
+                        "SELECT * FROM tasks WHERE calendar_event_id = %s",
+                        (task["calendar_event_id"],),
+                    )
+                    row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("Calendar task conflict occurred but existing task was not found.")
+                result = _v20_task_row_to_dict(cursor, row)
+                return result, created
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "calendar_task_persistence_failed", "type": type(exc).__name__},
+        ) from exc
+
+
+@app.post("/v20/calendar/scan", dependencies=[Depends(require_v20_device_token)])
+async def v20_scan_calendar_requests(
+    dry_run: bool = Query(default=True, description="Preview matching requests without writing them to Neon."),
+):
+    """Scan the next 7 days of the primary Google Calendar for titles beginning with 'בקשה:'."""
+    tz = V20_LOCAL_TZ
+    now = datetime.now(tz)
+    scan_end = now + timedelta(days=V20_CALENDAR_SCAN_DAYS)
+    events = await _google_list_calendar_events(now, scan_end)
+
+    matched = []
+    skipped = []
+    for event in events:
+        title = event.get("title", "")
+        if not title.startswith(V20_CALENDAR_REQUEST_PREFIX):
+            continue
+        event_id = event.get("id")
+        if not event_id:
+            skipped.append({"title": title, "reason": "missing_google_event_id"})
+            continue
+        title_instruction = title[len(V20_CALENDAR_REQUEST_PREFIX):].strip()
+        description = (event.get("description") or "").strip()
+        if not title_instruction:
+            skipped.append({"event_id": event_id, "reason": "empty_request_title"})
+            continue
+        instruction = title_instruction
+        if description:
+            instruction += "\nפרטים נוספים: " + description
+
+        scheduled_at, schedule_reason, status = _v20_resolve_schedule(event, now)
+        if scheduled_at is None:
+            skipped.append({
+                "event_id": event_id,
+                "title": title,
+                "reason": schedule_reason,
+                "message": "לא ניתן לקבוע שעה לאירוע יום שלם ללא שעה מפורשת בכותרת.",
+            })
+            continue
+
+        matched.append({
+            "calendar_id": "primary",
+            "calendar_event_id": event_id,
+            "instruction": instruction,
+            "event_start_at": event.get("start_at"),
+            "scheduled_at": scheduled_at,
+            "timezone": "Asia/Jerusalem",
+            "parsed_action": {
+                "source": "google_calendar",
+                "title": title,
+                "schedule_reason": schedule_reason,
+                "event_date": event.get("date"),
+            },
+            "status": status,
+        })
+
+    created_count = 0
+    duplicate_count = 0
+    persisted = []
+    if not dry_run:
+        for task in matched:
+            row, created = await asyncio.to_thread(_v20_store_scanned_task_sync, task)
+            created_count += int(created)
+            duplicate_count += int(not created)
+            persisted.append({
+                "task_id": str(row["task_id"]),
+                "calendar_event_id": row["calendar_event_id"],
+                "status": row["status"],
+                "scheduled_at": row["scheduled_at"].isoformat() if row.get("scheduled_at") else None,
+                "created": created,
+            })
+
+    preview = [
+        {
+            "calendar_event_id": task["calendar_event_id"],
+            "instruction": task["instruction"],
+            "event_start_at": task["event_start_at"],
+            "scheduled_at": task["scheduled_at"].isoformat(),
+            "status": task["status"],
+            "schedule_reason": task["parsed_action"]["schedule_reason"],
+        }
+        for task in matched
+    ]
+    return {
+        "status": "ok",
+        "dry_run": dry_run,
+        "calendar": "primary",
+        "timezone": "Asia/Jerusalem",
+        "scan_days": V20_CALENDAR_SCAN_DAYS,
+        "scan_started_at": now.isoformat(),
+        "scan_ends_at": scan_end.isoformat(),
+        "events_scanned": len(events),
+        "requests_matched": len(matched),
+        "created": created_count,
+        "duplicates": duplicate_count,
+        "skipped": skipped,
+        "preview": preview if dry_run else persisted,
+        "note": "No Gemini processing or audio playback is performed by this scanner.",
+    }
