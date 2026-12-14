@@ -2894,16 +2894,33 @@ SCHEDULED EXECUTION TIME:
 TIMEZONE:
 {task.get('timezone', 'Asia/Jerusalem')}
 
+SUPPORTED EXECUTABLE REQUEST TYPES:
+A. DATE-SPECIFIC WEATHER FORECAST READ ALOUD:
+   - intent: "get_weather_forecast_and_read_aloud"
+   - parameters: date (YYYY-MM-DD), location (use the configured default location unless the user explicitly specifies it), read_aloud=true
+   - required_services: ["weather_service", "tts_service"]
+B. MAGEN AVRAHAM ZMANIM (ONE OR MORE TIMES, OR ALL TIMES) READ ALOUD:
+   - intent: "get_zmanim"
+   - parameters.date: date in YYYY-MM-DD format; resolve words such as today/tomorrow relative to Asia/Jerusalem.
+   - parameters.zmanim: an array containing ONLY canonical keys from this exact allow-list:
+     ["alot_hashachar", "sunrise", "sof_zman_shema_mga", "chatzot", "mincha_gedola_mga", "mincha_ketana_mga", "plag_hamincha_mga", "sunset", "tzeit_hakochavim"]
+   - Select only the requested times. If the user asks for all daily zmanim, include all nine keys in the array.
+   - parameters.method: "magen_avraham_72"; parameters.location: configured default location; parameters.read_aloud=true.
+   - required_services: ["zmanim_service"]
+   - Do not create separate intents for individual zmanim. Use "get_zmanim" for a single time, multiple times, or all times.
+   - For backward compatibility, the executor also recognizes older saved intent "get_tzait_hakochavim" with parameters.zman="tzeit_hakochavim".
+
 IMPORTANT RULES:
-1. Understand natural language; do not restrict requests to a fixed command list.
+1. Understand natural language; do not restrict requests to a fixed command list, but only identify executable services that actually exist above or in the server.
 2. Identify existing server services, content generation, or combinations of services that may be needed.
-3. Do not invent services, APIs, capabilities, or successful actions.
+3. Do not invent services, APIs, capabilities, dates, or successful actions.
 4. Do not change the scheduled execution time.
 5. If the requested time conflicts with Calendar event time, or timing is ambiguous, set clarification_needed=true.
 6. Routine, clear, low-risk requests may be planned without confirmation.
 7. Critical, destructive, costly, privacy-sensitive, or external actions require_confirmation=true.
 8. If information is missing, ask one short, specific clarification question.
 9. This stage only creates a plan. No service may be called here.
+10. When a user requests one or more zmanim, never silently replace the requested subset with all times; only use all nine when the user explicitly asks for all daily zmanim.
 
 Return a JSON object with these fields:
 {{
@@ -3026,11 +3043,141 @@ async def v20_update_task(task_id: UUID, payload: V20TaskPatch):
 
 
 # ---------------------------
-# V20 TASK EXECUTOR - first supported workflow: date-specific weather + TTS
+# V20 TASK EXECUTOR - weather + full Magen Avraham zmanim + TTS
 # ---------------------------
 
-V20_EXECUTABLE_SERVICES = {"weather_service", "tts_service"}
+V20_EXECUTABLE_SERVICES = {"weather_service", "tts_service", "zmanim_service"}
 V20_ESP32_AUDIO_FORMAT = "PCM unsigned 8-bit, mono, 16000 Hz, raw"
+
+V20_ZMANIM_ORDER = [
+    ("alot_hashachar", "עלות השחר"),
+    ("sunrise", "נץ החמה"),
+    ("sof_zman_shema_mga", "סוף זמן קריאת שמע לפי המגן אברהם"),
+    ("chatzot", "חצות היום"),
+    ("mincha_gedola_mga", "מנחה גדולה לפי המגן אברהם"),
+    ("mincha_ketana_mga", "מנחה קטנה לפי המגן אברהם"),
+    ("plag_hamincha_mga", "פלג המנחה לפי המגן אברהם"),
+    ("sunset", "שקיעת החמה"),
+    ("tzeit_hakochavim", "צאת הכוכבים לפי 72 דקות"),
+]
+V20_ZMANIM_KEYS = {key for key, _ in V20_ZMANIM_ORDER}
+V20_ZMANIM_ALIASES = {
+    "alot_hashachar": "alot_hashachar", "alot": "alot_hashachar", "dawn": "alot_hashachar",
+    "עלות השחר": "alot_hashachar", "עלות": "alot_hashachar",
+    "sunrise": "sunrise", "netz": "sunrise", "netz_hachama": "sunrise",
+    "נץ החמה": "sunrise", "הנץ": "sunrise", "נץ": "sunrise",
+    "sof_zman_shema_mga": "sof_zman_shema_mga", "sof_zman_shema": "sof_zman_shema_mga",
+    "סוף זמן קריאת שמע": "sof_zman_shema_mga", "סוף זמן שמע": "sof_zman_shema_mga",
+    "chatzot": "chatzot", "chatzos": "chatzot", "חצות": "chatzot", "חצות היום": "chatzot",
+    "mincha_gedola_mga": "mincha_gedola_mga", "mincha_gedola": "mincha_gedola_mga",
+    "מנחה גדולה": "mincha_gedola_mga",
+    "mincha_ketana_mga": "mincha_ketana_mga", "mincha_ketana": "mincha_ketana_mga",
+    "מנחה קטנה": "mincha_ketana_mga",
+    "plag_hamincha_mga": "plag_hamincha_mga", "plag_hamincha": "plag_hamincha_mga",
+    "plag": "plag_hamincha_mga", "פלג המנחה": "plag_hamincha_mga", "פלג": "plag_hamincha_mga",
+    "sunset": "sunset", "shkia": "sunset", "shkiah": "sunset",
+    "שקיעה": "sunset", "שקיעת החמה": "sunset",
+    "tzeit_hakochavim": "tzeit_hakochavim", "tzait_hakochavim": "tzeit_hakochavim",
+    "tzeit": "tzeit_hakochavim", "tzait": "tzeit_hakochavim",
+    "צאת הכוכבים": "tzeit_hakochavim", "צאת": "tzeit_hakochavim",
+}
+
+
+def _v20_normalize_zmanim_selection(params: dict, intent: str) -> list[str]:
+    """Validate and normalize Gemini's requested zmanim against the server allow-list."""
+    requested = params.get("zmanim")
+    if requested is None:
+        # Compatibility with the first Zmanim analysis which emitted one `zman` field.
+        requested = params.get("zman")
+    if requested is None and intent == "get_tzait_hakochavim":
+        requested = "tzeit_hakochavim"
+    if isinstance(requested, str):
+        normalized_text = requested.strip().casefold()
+        if normalized_text in {"all", "all_zmanim", "all_daily_zmanim", "הכל", "כל הזמנים", "כל זמני היום"}:
+            return [key for key, _ in V20_ZMANIM_ORDER]
+        requested = [requested]
+    if not isinstance(requested, list) or not requested:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "missing_zmanim_selection",
+                "message": "Specify one or more zmanim keys, or explicitly request all daily zmanim.",
+                "allowed_zmanim": [key for key, _ in V20_ZMANIM_ORDER],
+            },
+        )
+    selected = []
+    invalid = []
+    for item in requested:
+        if not isinstance(item, str):
+            invalid.append(str(item))
+            continue
+        key = V20_ZMANIM_ALIASES.get(item.strip().casefold())
+        if key is None:
+            invalid.append(item)
+        elif key not in selected:
+            selected.append(key)
+    if invalid:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "unsupported_zmanim", "invalid_values": invalid,
+                    "allowed_zmanim": [key for key, _ in V20_ZMANIM_ORDER]},
+        )
+    # Keep canonical daytime order, regardless of the order Gemini returned.
+    return [key for key, _ in V20_ZMANIM_ORDER if key in selected]
+
+
+def _v20_parse_target_date(value, fallback: Optional[date] = None) -> date:
+    """Parse ISO dates and common Hebrew relative-date values in Israel time."""
+    if value in (None, ""):
+        return fallback or datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    raw = str(value).strip()
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        normalized = raw.casefold()
+        today = datetime.now(ZoneInfo(LOCATION["timezone"])).date()
+        if normalized in {"today", "היום"}:
+            return today
+        if normalized in {"tomorrow", "מחר"}:
+            return today + timedelta(days=1)
+        if normalized in {"day after tomorrow", "מחרתיים"}:
+            return today + timedelta(days=2)
+        raise HTTPException(status_code=422, detail="Date must be YYYY-MM-DD, today, tomorrow, or מחרתיים.")
+
+
+def _v20_build_selected_zmanim_message(data: dict, selected_keys: list[str]) -> tuple[str, dict]:
+    """Build a Hebrew spoken message and a compact response for selected MGA times."""
+    times = data.get("times") or {}
+    labels = data.get("labels_he") or {}
+    selected_items = []
+    missing = []
+    for key, fallback_label in V20_ZMANIM_ORDER:
+        if key not in selected_keys:
+            continue
+        time_value = times.get(key)
+        if not time_value:
+            missing.append(key)
+            continue
+        selected_items.append({"key": key, "label": labels.get(key, fallback_label), "time": time_value})
+    if missing or not selected_items:
+        raise HTTPException(status_code=502, detail={"error": "zmanim_data_incomplete", "missing": missing})
+
+    intro = (
+        f"זמני היום ב{LOCATION['name']}, {data.get('date_hebrew')}, "
+        "לפי שיטת המגן אברהם של 72 דקות."
+    )
+    spoken_parts = [intro]
+    for item in selected_items:
+        spoken_parts.append(f"{item['label']}, בשעה {item['time']}.")
+    spoken_parts.append(
+        "הזמנים מחושבים לפי מגן אברהם, מעלות השחר 72 דקות לפני הנץ ועד צאת הכוכבים 72 דקות לאחר השקיעה."
+    )
+    return " ".join(spoken_parts), {
+        item["key"]: {"label": item["label"], "time": item["time"]}
+        for item in selected_items
+    }
 
 
 def _v20_claim_task_for_execution_sync(task_id: UUID) -> Optional[dict]:
@@ -3143,9 +3290,10 @@ def _v20_get_task_audio_sync(task_id: UUID) -> Optional[tuple[bytes, dict]]:
         raise HTTPException(status_code=503, detail={"error": "task_audio_read_failed", "type": type(exc).__name__}) from exc
 
 
+
 @app.post("/v20/tasks/{task_id}/execute", dependencies=[Depends(require_v20_device_token)])
 async def v20_execute_task(task_id: UUID):
-    """Prepare the task audio now; this endpoint does not play it at scheduled_at."""
+    """Prepare task audio for supported weather or Magen Avraham zmanim requests."""
     original = await asyncio.to_thread(_v20_get_task_sync, task_id)
     if original is None:
         raise HTTPException(status_code=404, detail="Task not found.")
@@ -3161,56 +3309,63 @@ async def v20_execute_task(task_id: UUID):
     if analysis.get("requires_confirmation") or analysis.get("clarification_needed"):
         raise HTTPException(status_code=409, detail="Task requires confirmation or clarification before execution.")
 
-    # First executor release is intentionally narrow: only the tested weather + speech workflow.
-    if analysis.get("intent") != "get_weather_forecast_and_read_aloud":
-        raise HTTPException(status_code=422, detail="This executor version supports only date-specific weather forecasts read aloud.")
-    services = analysis.get("required_services") or []
-    # Gemini may describe the same approved services using short names
-    # ("weather", "tts") or the server's canonical names
-    # ("weather_service", "tts_service"). Normalize aliases before allowlist validation.
+    intent = str(analysis.get("intent", "")).strip().casefold()
+    params = analysis.get("parameters") or {}
+    if not isinstance(params, dict):
+        raise HTTPException(status_code=422, detail="Gemini analysis parameters must be an object.")
+
     service_aliases = {
-        "weather": "weather_service",
-        "weather_service": "weather_service",
-        "tts": "tts_service",
-        "tts_service": "tts_service",
+        "weather": "weather_service", "weather_service": "weather_service",
+        "tts": "tts_service", "tts_service": "tts_service",
+        "zmanim": "zmanim_service", "zmanim_service": "zmanim_service",
+        "mga_zmanim": "zmanim_service", "magen_avraham": "zmanim_service",
     }
+    services = analysis.get("required_services") or []
     if not isinstance(services, list) or not all(isinstance(item, str) for item in services):
         raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "allowed_services": sorted(V20_EXECUTABLE_SERVICES)})
-    normalized_services = {service_aliases.get(item.strip().lower()) for item in services}
-    if None in normalized_services or normalized_services != V20_EXECUTABLE_SERVICES:
+    normalized_services = {service_aliases.get(item.strip().casefold()) for item in services}
+    if None in normalized_services:
         raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "allowed_services": sorted(V20_EXECUTABLE_SERVICES)})
-    params = analysis.get("parameters") or {}
-    if params.get("read_aloud") is not True:
-        raise HTTPException(status_code=422, detail="The current executor requires read_aloud=true.")
-    # Gemini may use a semantic placeholder for the user's configured location.
-    # Resolve only known aliases to the server's fixed LOCATION; never accept
-    # an arbitrary model-supplied city in this first executor release.
+
+    is_weather = intent == "get_weather_forecast_and_read_aloud"
+    is_zmanim = intent in {"get_zmanim", "get_mga_zmanim", "get_tzait_hakochavim"}
+    if not is_weather and not is_zmanim:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "unsupported_intent", "message": "This executor supports date-specific weather forecasts and Magen Avraham zmanim.",
+                    "supported_intents": ["get_weather_forecast_and_read_aloud", "get_zmanim"]},
+        )
+
+    if is_weather and params.get("read_aloud") is not True:
+        raise HTTPException(status_code=422, detail="The current weather executor requires read_aloud=true.")
+    if is_zmanim and params.get("read_aloud", True) is not True:
+        raise HTTPException(status_code=422, detail="The current Zmanim executor prepares spoken audio; read_aloud must be true.")
+
+    # Resolve only known aliases to the configured Petah Tikva location.
     location = params.get("location", "default")
     normalized_location = str(location or "default").strip().casefold().replace("_", " ")
     allowed_default_location_aliases = {
-        "default",
-        "default user location",
-        "user default location",
-        LOCATION["name"].casefold(),
-        "petah tikva",
-        "פתח תקווה",
+        "default", "default user location", "user default location",
+        LOCATION["name"].casefold(), "petah tikva", "פתח תקווה",
     }
     if normalized_location not in allowed_default_location_aliases:
         raise HTTPException(
             status_code=422,
-            detail={
-                "error": "unsupported_location",
-                "message": "The first executor version only supports the configured default location.",
-                "configured_location": LOCATION["name"],
-                "received_location": location,
-            },
+            detail={"error": "unsupported_location", "message": "The V20 executor only supports the configured default location.",
+                    "configured_location": LOCATION["name"], "received_location": location},
         )
-    # All accepted aliases resolve to the server-configured location.
-    location = LOCATION["name"]
-    try:
-        target_date = date.fromisoformat(str(params.get("date", "")))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Gemini analysis must include parameters.date in YYYY-MM-DD format.") from exc
+
+    # Keep the existing weather contract unchanged; Zmanim accepts the older single-zman schema too.
+    if is_weather:
+        if normalized_services != {"weather_service", "tts_service"}:
+            raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["weather_service", "tts_service"]})
+        target_date = _v20_parse_target_date(params.get("date"))
+        selected_zmanim = None
+    else:
+        if normalized_services not in ({"zmanim_service"}, {"zmanim_service", "tts_service"}):
+            raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["zmanim_service"]})
+        target_date = _v20_parse_target_date(params.get("date"))
+        selected_zmanim = _v20_normalize_zmanim_selection(params, intent)
 
     claimed = await asyncio.to_thread(_v20_claim_task_for_execution_sync, task_id)
     if claimed is None:
@@ -3218,8 +3373,22 @@ async def v20_execute_task(task_id: UUID):
         raise HTTPException(status_code=409, detail=f"Task was already claimed or changed status to '{latest.get('status') if latest else 'missing'}'.")
 
     try:
-        forecast = await fetch_weather_for_date(target_date)
-        spoken_text = build_weather_date_message(forecast)
+        if is_weather:
+            forecast = await fetch_weather_for_date(target_date)
+            spoken_text = build_weather_date_message(forecast)
+            result_payload = {"forecast": forecast}
+        else:
+            zmanim_data = await fetch_mga_zmanim(target_date)
+            spoken_text, selected_times = _v20_build_selected_zmanim_message(zmanim_data, selected_zmanim)
+            result_payload = {
+                "date": zmanim_data.get("date"),
+                "date_hebrew": zmanim_data.get("date_hebrew"),
+                "location": LOCATION["name"],
+                "method": zmanim_data.get("method_he"),
+                "requested_zmanim": selected_zmanim,
+                "zmanim": selected_times,
+            }
+
         source_pcm = await generate_gemini_pcm(spoken_text, timeout_seconds=120.0)
         esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
         duration = len(esp32_pcm) / 16000.0
@@ -3227,8 +3396,8 @@ async def v20_execute_task(task_id: UUID):
         return {
             "status": "ready",
             "task_id": str(task_id),
-            "intent": analysis.get("intent"),
-            "forecast": forecast,
+            "intent": intent,
+            **result_payload,
             "spoken_text": spoken_text,
             "audio_generated": True,
             "audio_stored_in": "Neon PostgreSQL task_audio",
