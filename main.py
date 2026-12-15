@@ -3726,3 +3726,105 @@ async def v20_scan_calendar_requests(
         "preview": preview if dry_run else persisted,
         "note": "No Gemini processing or audio playback is performed by this scanner.",
     }
+
+
+# ---------------------------
+# V20 AUTOMATED CALENDAR PIPELINE
+# ---------------------------
+
+_v20_calendar_pipeline_lock = asyncio.Lock()
+
+
+@app.post("/v20/calendar/process", dependencies=[Depends(require_v20_device_token)])
+async def v20_process_calendar_requests():
+    """Run SCAN -> ANALYZE -> EXECUTE for new, safe Calendar requests.
+
+    This endpoint prepares audio only. Playback remains the responsibility of the ESP32
+    at each task's scheduled_at time. Repeated calls are safe: Calendar event IDs are
+    unique in Neon, and execution uses the existing atomic task-claim operation.
+    """
+    if _v20_calendar_pipeline_lock.locked():
+        return {
+            "status": "already_running",
+            "message": "A V20 Calendar processing cycle is already in progress.",
+        }
+
+    async with _v20_calendar_pipeline_lock:
+        scan_result = await v20_scan_calendar_requests(dry_run=False)
+        analyzed = []
+        executed = []
+        skipped = []
+        failed = []
+        offset = 0
+        pending_tasks = []
+
+        # Snapshot all pending tasks before changing their statuses; this avoids
+        # offset-pagination skips as tasks move from pending to ready/failed.
+        while True:
+            page = await asyncio.to_thread(_v20_list_tasks_sync, "pending", 100, offset)
+            if not page:
+                break
+            pending_tasks.extend(page)
+            if len(page) < 100:
+                break
+            offset += len(page)
+
+        for task in pending_tasks:
+            task_id = task.get("task_id")
+            if not task_id:
+                continue
+            task_id_text = str(task_id)
+            try:
+                parsed_action = task.get("parsed_action") or {}
+                saved_analysis = parsed_action.get("analysis") if isinstance(parsed_action, dict) else None
+
+                if not isinstance(saved_analysis, dict):
+                    analysis_result = await v20_analyze_task(UUID(task_id_text))
+                    analyzed.append({
+                        "task_id": task_id_text,
+                        "status": analysis_result.get("task_status"),
+                    })
+                    if analysis_result.get("task_status") != "pending":
+                        skipped.append({
+                            "task_id": task_id_text,
+                            "reason": "confirmation_or_clarification_required",
+                        })
+                        continue
+                    saved_analysis = analysis_result.get("analysis") or {}
+
+                if saved_analysis.get("requires_confirmation") or saved_analysis.get("clarification_needed"):
+                    skipped.append({"task_id": task_id_text, "reason": "confirmation_or_clarification_required"})
+                    continue
+
+                execute_result = await v20_execute_task(UUID(task_id_text))
+                executed.append({
+                    "task_id": task_id_text,
+                    "status": execute_result.get("status"),
+                    "audio_generated": execute_result.get("audio_generated", False),
+                    "scheduled_at": execute_result.get("scheduled_at"),
+                })
+            except HTTPException as exc:
+                # A concurrent device/client may have changed the task status.
+                # Record the task-level failure and continue processing other tasks.
+                failed.append({
+                    "task_id": task_id_text,
+                    "http_status": exc.status_code,
+                    "detail": exc.detail,
+                })
+            except Exception as exc:
+                failed.append({
+                    "task_id": task_id_text,
+                    "error": type(exc).__name__,
+                })
+
+
+        return {
+            "status": "ok" if not failed else "completed_with_errors",
+            "pipeline": ["SCAN", "ANALYZE", "EXECUTE"],
+            "scan": scan_result,
+            "analyzed": analyzed,
+            "executed": executed,
+            "skipped": skipped,
+            "failed": failed,
+            "playback": "ESP32 handles download and scheduled playback separately.",
+        }
