@@ -3355,33 +3355,33 @@ normalized_location = (
     .replace("_", " ")
 )
 
-allowed_default_location_aliases = {
-    "default",
-    "default user location",
-    "user default location",
-    "configured default location",  # NEW FIX
-    LOCATION["name"].casefold(),
-    "petah tikva",
-    "פתח תקווה",
-}
+    allowed_default_location_aliases = {
+        "default",
+        "default user location",
+        "user default location",
+        "configured default location",  # NEW FIX
+        LOCATION["name"].casefold(),
+        "petah tikva",
+        "פתח תקווה",
+    }
 
-if normalized_location not in allowed_default_location_aliases:
-    raise HTTPException(
-        status_code=422,
-        detail={
-            "error": "unsupported_location",
-            "message": "The V20 executor only supports the configured default location.",
-            "configured_location": LOCATION["name"],
-            "received_location": location,
-        },
-    )
-    
     if normalized_location not in allowed_default_location_aliases:
         raise HTTPException(
             status_code=422,
-            detail={"error": "unsupported_location", "message": "The V20 executor only supports the configured default location.",
-                    "configured_location": LOCATION["name"], "received_location": location},
+            detail={
+                "error": "unsupported_location",
+                "message": "The V20 executor only supports the configured default location.",
+                "configured_location": LOCATION["name"],
+                "received_location": location,
+            },
         )
+        
+        if normalized_location not in allowed_default_location_aliases:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "unsupported_location", "message": "The V20 executor only supports the configured default location.",
+                        "configured_location": LOCATION["name"], "received_location": location},
+            )
 
     # Keep the existing weather contract unchanged; Zmanim accepts the older single-zman schema too.
     if is_weather:
