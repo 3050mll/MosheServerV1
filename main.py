@@ -2878,12 +2878,12 @@ def _v20_record_analysis_failure_sync(task_id: UUID, message: str) -> dict:
                                     THEN (parsed_action->>'analysis_retry_count')::integer + 1
                                     ELSE 1
                                 END,
-                                'analysis_last_error', %s,
+                                'analysis_last_error', %s::text,
                                 'analysis_last_attempt_at', NOW()::text
                             ),
-                        last_error = %s,
+                        last_error = %s::text,
                         updated_at = NOW()
-                    WHERE task_id = %s
+                    WHERE task_id = %s::uuid
                     RETURNING
                         (parsed_action->>'analysis_retry_count')::integer,
                         parsed_action->>'analysis_last_error',
