@@ -3341,25 +3341,20 @@ async def v20_execute_task(task_id: UUID):
     if is_zmanim and params.get("read_aloud", True) is not True:
         raise HTTPException(status_code=422, detail="The current Zmanim executor prepares spoken audio; read_aloud must be true.")
 
-    # Resolve only known aliases to the configured Petah Tikva location.
+    # Resolve known aliases to the configured default location.
     location = params.get("location", "default")
-    normalized_location = str(location or "default").strip().casefold().replace("_", " ")
-
-    # Resolve known aliases to configured default location.
-location = params.get("location", "default")
-
-normalized_location = (
-    str(location or "default")
-    .strip()
-    .casefold()
-    .replace("_", " ")
-)
+    normalized_location = (
+        str(location or "default")
+        .strip()
+        .casefold()
+        .replace("_", " ")
+    )
 
     allowed_default_location_aliases = {
         "default",
         "default user location",
         "user default location",
-        "configured default location",  # NEW FIX
+        "configured default location",
         LOCATION["name"].casefold(),
         "petah tikva",
         "פתח תקווה",
@@ -3375,13 +3370,6 @@ normalized_location = (
                 "received_location": location,
             },
         )
-        
-        if normalized_location not in allowed_default_location_aliases:
-            raise HTTPException(
-                status_code=422,
-                detail={"error": "unsupported_location", "message": "The V20 executor only supports the configured default location.",
-                        "configured_location": LOCATION["name"], "received_location": location},
-            )
 
     # Keep the existing weather contract unchanged; Zmanim accepts the older single-zman schema too.
     if is_weather:
