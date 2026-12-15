@@ -2860,34 +2860,57 @@ async def v20_get_task(task_id: UUID):
     return result
 
 
-def _v20_record_analysis_failure_sync(task_id: UUID, message: str) -> int:
-    """Persist an ANALYZE failure and increment its bounded retry counter without losing the task."""
+def _v20_record_analysis_failure_sync(task_id: UUID, message: str) -> dict:
+    """Persist an ANALYZE failure and return an explicit persistence result for diagnostics."""
+    safe_message = str(message)[:4000]
     try:
         with _v20_db_connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
-                    UPDATE tasks
+                    UPDATE public.tasks
                     SET parsed_action =
                             COALESCE(parsed_action, '{}'::jsonb)
                             || jsonb_build_object(
                                 'analysis_retry_count',
-                                COALESCE((parsed_action->>'analysis_retry_count')::integer, 0) + 1,
+                                CASE
+                                    WHEN COALESCE(parsed_action->>'analysis_retry_count', '') ~ '^[0-9]+$'
+                                    THEN (parsed_action->>'analysis_retry_count')::integer + 1
+                                    ELSE 1
+                                END,
                                 'analysis_last_error', %s,
                                 'analysis_last_attempt_at', NOW()::text
                             ),
                         last_error = %s,
                         updated_at = NOW()
                     WHERE task_id = %s
-                    RETURNING (parsed_action->>'analysis_retry_count')::integer
+                    RETURNING
+                        (parsed_action->>'analysis_retry_count')::integer,
+                        parsed_action->>'analysis_last_error',
+                        last_error,
+                        updated_at
                     """,
-                    (message[:4000], message[:4000], task_id),
+                    (safe_message, safe_message, task_id),
                 )
                 row = cursor.fetchone()
-                return int(row[0]) if row else 0
-    except Exception:
-        # Do not mask the original Gemini/API failure. The pipeline will report it.
-        return 0
+                if row is None:
+                    result = {"saved": False, "retry_count": None, "error": "task_not_found"}
+                    print(f"[V20_ANALYSIS_PERSISTENCE] task_id={task_id} result={result}", flush=True)
+                    return result
+                result = {
+                    "saved": True,
+                    "retry_count": int(row[0]),
+                    "analysis_last_error": row[1],
+                    "last_error": row[2],
+                    "updated_at": row[3].isoformat() if row[3] else None,
+                }
+                print(f"[V20_ANALYSIS_PERSISTENCE] task_id={task_id} result={result}", flush=True)
+                return result
+    except Exception as exc:
+        # Preserve the original Gemini/API error, but never hide a failed DB write.
+        result = {"saved": False, "retry_count": None, "error": type(exc).__name__, "message": str(exc)[:1000]}
+        print(f"[V20_ANALYSIS_PERSISTENCE_ERROR] task_id={task_id} result={result}", flush=True)
+        return result
 
 
 @app.post("/v20/tasks/{task_id}/analyze", dependencies=[Depends(require_v20_device_token)])
@@ -3054,27 +3077,51 @@ Return a JSON object with these fields:
     except HTTPException:
         raise
     except httpx.TimeoutException as exc:
-        await asyncio.to_thread(
+        persistence = await asyncio.to_thread(
             _v20_record_analysis_failure_sync, task_id, "Gemini request timed out."
         )
-        raise HTTPException(status_code=504, detail="Gemini request timed out.") from exc
+        detail = {
+            "error": "gemini_timeout",
+            "message": "Gemini request timed out.",
+            "analysis_error_saved": persistence.get("saved", False),
+            "analysis_retry_count": persistence.get("retry_count"),
+            "persistence_error": persistence.get("message") if not persistence.get("saved") else None,
+        }
+        raise HTTPException(status_code=504, detail=detail) from exc
     except httpx.HTTPStatusError as exc:
         detail = {"error": "gemini_request_failed", "http_status": exc.response.status_code}
-        await asyncio.to_thread(
+        persistence = await asyncio.to_thread(
             _v20_record_analysis_failure_sync, task_id, json.dumps(detail, ensure_ascii=False)
         )
+        detail["analysis_error_saved"] = persistence.get("saved", False)
+        detail["analysis_retry_count"] = persistence.get("retry_count")
+        if not persistence.get("saved"):
+            detail["persistence_error"] = persistence.get("message")
         raise HTTPException(status_code=502, detail=detail) from exc
     except (ValueError, json.JSONDecodeError) as exc:
         detail = {"error": "gemini_invalid_response", "message": str(exc)}
-        await asyncio.to_thread(
+        persistence = await asyncio.to_thread(
             _v20_record_analysis_failure_sync, task_id, json.dumps(detail, ensure_ascii=False)
         )
+        detail["analysis_error_saved"] = persistence.get("saved", False)
+        detail["analysis_retry_count"] = persistence.get("retry_count")
+        if not persistence.get("saved"):
+            detail["persistence_error"] = persistence.get("message")
         raise HTTPException(status_code=502, detail=detail) from exc
     except httpx.HTTPError as exc:
-        await asyncio.to_thread(
-            _v20_record_analysis_failure_sync, task_id, f"Gemini communication error: {type(exc).__name__}"
+        message = f"Gemini communication error: {type(exc).__name__}"
+        persistence = await asyncio.to_thread(
+            _v20_record_analysis_failure_sync, task_id, message
         )
-        raise HTTPException(status_code=502, detail="Could not communicate with Gemini.") from exc
+        detail = {
+            "error": "gemini_communication_error",
+            "message": "Could not communicate with Gemini.",
+            "analysis_error_saved": persistence.get("saved", False),
+            "analysis_retry_count": persistence.get("retry_count"),
+        }
+        if not persistence.get("saved"):
+            detail["persistence_error"] = persistence.get("message")
+        raise HTTPException(status_code=502, detail=detail) from exc
 
 
 @app.patch("/v20/tasks/{task_id}", dependencies=[Depends(require_v20_device_token)])
