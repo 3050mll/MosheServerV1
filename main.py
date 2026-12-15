@@ -19,7 +19,7 @@ import secrets
 import time
 import wave
 from urllib.parse import urlencode, quote
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
@@ -3735,6 +3735,39 @@ async def v20_scan_calendar_requests(
 _v20_calendar_pipeline_lock = asyncio.Lock()
 
 
+def _v20_cancel_expired_tasks_sync(now_utc: datetime) -> list:
+    """Cancel tasks whose scheduled time has passed; they must never be played late."""
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'cancelled',
+                        last_error = 'Skipped automatically: scheduled_at has already passed.',
+                        updated_at = NOW()
+                    WHERE scheduled_at < %s
+                      AND status IN ('pending', 'preparing', 'ready', 'downloaded')
+                    RETURNING task_id, scheduled_at, status
+                    """,
+                    (now_utc,),
+                )
+                return [
+                    {
+                        "task_id": str(row[0]),
+                        "scheduled_at": row[1].isoformat() if row[1] else None,
+                        "status": row[2],
+                        "reason": "scheduled_time_passed",
+                    }
+                    for row in cursor.fetchall()
+                ]
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "expired_task_cleanup_failed", "type": type(exc).__name__},
+        ) from exc
+
+
 @app.post("/v20/calendar/process", dependencies=[Depends(require_v20_device_token)])
 async def v20_process_calendar_requests():
     """Run SCAN -> ANALYZE -> EXECUTE for new, safe Calendar requests.
@@ -3755,6 +3788,14 @@ async def v20_process_calendar_requests():
         executed = []
         skipped = []
         failed = []
+
+        # User policy: never execute or play a task after its scheduled time.
+        # Cancel expired queued tasks before taking the pending-task snapshot.
+        expired_tasks = await asyncio.to_thread(
+            _v20_cancel_expired_tasks_sync, datetime.now(timezone.utc)
+        )
+        skipped.extend(expired_tasks)
+
         offset = 0
         pending_tasks = []
 
@@ -3824,6 +3865,7 @@ async def v20_process_calendar_requests():
             "scan": scan_result,
             "analyzed": analyzed,
             "executed": executed,
+            "expired_tasks_cancelled": expired_tasks,
             "skipped": skipped,
             "failed": failed,
             "playback": "ESP32 handles download and scheduled playback separately.",
