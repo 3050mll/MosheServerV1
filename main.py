@@ -2765,8 +2765,13 @@ def _v20_save_analysis_sync(task_id: UUID, analysis: dict, new_status: str) -> O
                     UPDATE tasks
                     SET parsed_action =
                         COALESCE(parsed_action, '{}'::jsonb)
-                        || jsonb_build_object('analysis', %s::jsonb),
+                        || jsonb_build_object(
+                            'analysis', %s::jsonb,
+                            'analysis_retry_count', 0,
+                            'analysis_last_error', NULL
+                        ),
                         status = %s,
+                        last_error = NULL,
                         updated_at = NOW()
                     WHERE task_id = %s
                     RETURNING *
@@ -2853,6 +2858,36 @@ async def v20_get_task(task_id: UUID):
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return result
+
+
+def _v20_record_analysis_failure_sync(task_id: UUID, message: str) -> int:
+    """Persist an ANALYZE failure and increment its bounded retry counter without losing the task."""
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE tasks
+                    SET parsed_action =
+                            COALESCE(parsed_action, '{}'::jsonb)
+                            || jsonb_build_object(
+                                'analysis_retry_count',
+                                COALESCE((parsed_action->>'analysis_retry_count')::integer, 0) + 1,
+                                'analysis_last_error', %s,
+                                'analysis_last_attempt_at', NOW()::text
+                            ),
+                        last_error = %s,
+                        updated_at = NOW()
+                    WHERE task_id = %s
+                    RETURNING (parsed_action->>'analysis_retry_count')::integer
+                    """,
+                    (message[:4000], message[:4000], task_id),
+                )
+                row = cursor.fetchone()
+                return int(row[0]) if row else 0
+    except Exception:
+        # Do not mask the original Gemini/API failure. The pipeline will report it.
+        return 0
 
 
 @app.post("/v20/tasks/{task_id}/analyze", dependencies=[Depends(require_v20_device_token)])
@@ -3019,18 +3054,26 @@ Return a JSON object with these fields:
     except HTTPException:
         raise
     except httpx.TimeoutException as exc:
+        await asyncio.to_thread(
+            _v20_record_analysis_failure_sync, task_id, "Gemini request timed out."
+        )
         raise HTTPException(status_code=504, detail="Gemini request timed out.") from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail={"error": "gemini_request_failed", "http_status": exc.response.status_code},
-        ) from exc
+        detail = {"error": "gemini_request_failed", "http_status": exc.response.status_code}
+        await asyncio.to_thread(
+            _v20_record_analysis_failure_sync, task_id, json.dumps(detail, ensure_ascii=False)
+        )
+        raise HTTPException(status_code=502, detail=detail) from exc
     except (ValueError, json.JSONDecodeError) as exc:
-        raise HTTPException(
-            status_code=502,
-            detail={"error": "gemini_invalid_response", "message": str(exc)},
-        ) from exc
+        detail = {"error": "gemini_invalid_response", "message": str(exc)}
+        await asyncio.to_thread(
+            _v20_record_analysis_failure_sync, task_id, json.dumps(detail, ensure_ascii=False)
+        )
+        raise HTTPException(status_code=502, detail=detail) from exc
     except httpx.HTTPError as exc:
+        await asyncio.to_thread(
+            _v20_record_analysis_failure_sync, task_id, f"Gemini communication error: {type(exc).__name__}"
+        )
         raise HTTPException(status_code=502, detail="Could not communicate with Gemini.") from exc
 
 
@@ -3796,20 +3839,19 @@ async def v20_process_calendar_requests():
         )
         skipped.extend(expired_tasks)
 
-        offset = 0
+        # Process only tasks represented in this Calendar scan. This includes
+        # newly created tasks and duplicates that are still pending, but excludes
+        # unrelated historical pending tasks elsewhere in Neon.
         pending_tasks = []
+        for scanned in scan_result.get("preview", []):
+            scanned_id = scanned.get("task_id")
+            if not scanned_id:
+                continue
+            current = await asyncio.to_thread(_v20_get_task_sync, UUID(str(scanned_id)))
+            if current and current.get("status") == "pending":
+                pending_tasks.append(current)
 
-        # Snapshot all pending tasks before changing their statuses; this avoids
-        # offset-pagination skips as tasks move from pending to ready/failed.
-        while True:
-            page = await asyncio.to_thread(_v20_list_tasks_sync, "pending", 100, offset)
-            if not page:
-                break
-            pending_tasks.extend(page)
-            if len(page) < 100:
-                break
-            offset += len(page)
-
+        MAX_ANALYSIS_ATTEMPTS = 3
         for task in pending_tasks:
             task_id = task.get("task_id")
             if not task_id:
@@ -3820,6 +3862,15 @@ async def v20_process_calendar_requests():
                 saved_analysis = parsed_action.get("analysis") if isinstance(parsed_action, dict) else None
 
                 if not isinstance(saved_analysis, dict):
+                    retry_count = int(parsed_action.get("analysis_retry_count", 0)) if isinstance(parsed_action, dict) else 0
+                    if retry_count >= MAX_ANALYSIS_ATTEMPTS:
+                        skipped.append({
+                            "task_id": task_id_text,
+                            "reason": "analysis_retry_limit_reached",
+                            "attempts": retry_count,
+                            "last_error": (parsed_action.get("analysis_last_error") if isinstance(parsed_action, dict) else None),
+                        })
+                        continue
                     analysis_result = await v20_analyze_task(UUID(task_id_text))
                     analyzed.append({
                         "task_id": task_id_text,
