@@ -3011,13 +3011,34 @@ Return a JSON object with these fields:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            response = await client.post(
-                GEMINI_REQUEST_URL,
-                headers=headers,
-                json=request_body,
-            )
-            response.raise_for_status()
+        # Gemini request analysis: allow up to 180 seconds and retry one time
+        # for temporary upstream availability/rate-limit HTTP errors.
+        transient_status_codes = {429, 500, 502, 503, 504}
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            for attempt in range(2):
+                try:
+                    response = await client.post(
+                        GEMINI_REQUEST_URL,
+                        headers=headers,
+                        json=request_body,
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.TimeoutException:
+                    # Do not retry a full 180-second timeout inside the same
+                    # Render request; persist it through the existing handler.
+                    raise
+                except httpx.HTTPStatusError as retry_exc:
+                    status_code = retry_exc.response.status_code
+                    if attempt >= 1 or status_code not in transient_status_codes:
+                        raise
+                    print(
+                        f"[V20_GEMINI_RETRY] task_id={task_id} "
+                        f"reason=http_{status_code} retry=1/1 delay_seconds=3",
+                        flush=True,
+                    )
+                    await asyncio.sleep(3)
+
             gemini_data = response.json()
 
         candidates = gemini_data.get("candidates", [])
@@ -3898,7 +3919,7 @@ async def v20_process_calendar_requests():
             if current and current.get("status") == "pending":
                 pending_tasks.append(current)
 
-        MAX_ANALYSIS_ATTEMPTS = 3
+        MAX_ANALYSIS_ATTEMPTS = 5
         for task in pending_tasks:
             task_id = task.get("task_id")
             if not task_id:
