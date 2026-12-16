@@ -1,5 +1,5 @@
 """
-Shabbat Voice Server - V13.1 (backward-compatible Parasha summary timeout and 300-word limit)
+Shabbat Voice Server - V20 (task counters, idempotent playback events, guarded status transitions)
 Hebcal -> Hebrew announcement -> Gemini 2.5 Flash Preview TTS.
 
 The API key must be stored in Render Environment as GEMINI_API_KEY.
@@ -2668,6 +2668,13 @@ class V20TaskPatch(BaseModel):
     last_error: Optional[str] = Field(default=None, max_length=4000)
 
 
+class V20TaskEvent(BaseModel):
+    """Idempotent device event. The ESP32 reuses event_id when retrying a report."""
+    event_id: UUID
+    event_type: str = Field(min_length=1, max_length=50)
+    details: Optional[dict] = None
+
+
 def _v20_task_row_to_dict(cursor, row) -> dict:
     return {column.name: value for column, value in zip(cursor.description, row)}
 
@@ -2803,19 +2810,43 @@ def _v20_patch_task_sync(task_id: UUID, changes: dict) -> Optional[dict]:
     if not changes:
         raise HTTPException(status_code=400, detail="No supported task fields were supplied.")
 
-    # Column names come only from the fixed allow-list above; values remain parameterized.
-    assignments = [f"{column} = %s" for column in changes]
-    values = list(changes.values())
-    if changes.get("status") == "downloaded" and "downloaded_at" not in changes:
-        assignments.append("downloaded_at = COALESCE(downloaded_at, NOW())")
-    if changes.get("status") == "completed" and "completed_at" not in changes:
-        assignments.append("completed_at = COALESCE(completed_at, NOW())")
-    assignments.append("updated_at = NOW()")
-    values.append(task_id)
-    sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE task_id = %s RETURNING *"
     try:
         with _v20_db_connect() as connection:
             with connection.cursor() as cursor:
+                # Serialize status changes so concurrent requests cannot move a task
+                # backwards or overwrite a terminal state.
+                cursor.execute("SELECT status FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+                current = cursor.fetchone()
+                if current is None:
+                    return None
+                current_status = current[0]
+                requested_status = changes.get("status")
+                if requested_status is not None:
+                    allowed_transitions = {
+                        "ready": {"downloaded"},
+                        "downloaded": {"completed", "failed"},
+                        "completed": set(),
+                        "cancelled": set(),
+                    }
+                    if requested_status != current_status and requested_status not in allowed_transitions.get(current_status, set()):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "error": "invalid_task_status_transition",
+                                "current_status": current_status,
+                                "requested_status": requested_status,
+                            },
+                        )
+
+                assignments = [f"{column} = %s" for column in changes]
+                values = list(changes.values())
+                if changes.get("status") == "downloaded" and "downloaded_at" not in changes:
+                    assignments.append("downloaded_at = COALESCE(downloaded_at, NOW())")
+                if changes.get("status") == "completed" and "completed_at" not in changes:
+                    assignments.append("completed_at = COALESCE(completed_at, NOW())")
+                assignments.append("updated_at = NOW()")
+                values.append(task_id)
+                sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE task_id = %s RETURNING *"
                 cursor.execute(sql, values)
                 row = cursor.fetchone()
                 return _v20_task_row_to_dict(cursor, row) if row else None
@@ -2823,6 +2854,75 @@ def _v20_patch_task_sync(task_id: UUID, changes: dict) -> Optional[dict]:
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail={"error": "task_database_operation_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_increment_download_attempt_sync(task_id: UUID) -> Optional[str]:
+    """Count every authenticated download request for an existing task, including rejected attempts."""
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE tasks SET download_attempts = download_attempts + 1, updated_at = NOW() "
+                    "WHERE task_id = %s RETURNING status",
+                    (task_id,),
+                )
+                row = cursor.fetchone()
+                return row[0] if row else None
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "download_attempt_counter_failed", "type": type(exc).__name__}) from exc
+
+
+def _v20_record_task_event_sync(task_id: UUID, event: dict) -> dict:
+    """Persist an idempotent device event and increment playback attempts exactly once."""
+    if event.get("event_type") != "playback_started":
+        raise HTTPException(status_code=400, detail="Unsupported task event. Allowed event_type: playback_started.")
+    try:
+        with _v20_db_connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT status FROM tasks WHERE task_id = %s FOR UPDATE", (task_id,))
+                task = cursor.fetchone()
+                if task is None:
+                    return {"found": False}
+
+                cursor.execute(
+                    """
+                    INSERT INTO v20_task_events (event_id, task_id, event_type, details)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (event_id) DO NOTHING
+                    RETURNING event_id
+                    """,
+                    (event["event_id"], task_id, event["event_type"], Jsonb(event.get("details") or {})),
+                )
+                inserted = cursor.fetchone()
+                if inserted is None:
+                    cursor.execute(
+                        "SELECT task_id, event_type FROM v20_task_events WHERE event_id = %s",
+                        (event["event_id"],),
+                    )
+                    prior = cursor.fetchone()
+                    if prior is None or prior[0] != task_id or prior[1] != event["event_type"]:
+                        raise HTTPException(status_code=409, detail="event_id_conflict")
+                    cursor.execute("SELECT playback_attempts FROM tasks WHERE task_id = %s", (task_id,))
+                    attempts = cursor.fetchone()[0]
+                    return {"found": True, "duplicate": True, "playback_attempts": attempts}
+
+                if task[0] != "downloaded":
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"error": "playback_event_requires_downloaded_task", "current_status": task[0]},
+                    )
+
+                cursor.execute(
+                    "UPDATE tasks SET playback_attempts = playback_attempts + 1, updated_at = NOW() "
+                    "WHERE task_id = %s RETURNING playback_attempts",
+                    (task_id,),
+                )
+                attempts = cursor.fetchone()[0]
+                return {"found": True, "duplicate": False, "playback_attempts": attempts}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"error": "task_event_record_failed", "type": type(exc).__name__}) from exc
 
 
 @app.get("/v20/health", dependencies=[Depends(require_v20_device_token)])
@@ -3157,6 +3257,15 @@ async def v20_update_task(task_id: UUID, payload: V20TaskPatch):
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return result
+
+
+@app.post("/v20/tasks/{task_id}/events", dependencies=[Depends(require_v20_device_token)])
+async def v20_record_task_event(task_id: UUID, payload: V20TaskEvent):
+    """Record an idempotent ESP32 event such as playback_started."""
+    result = await asyncio.to_thread(_v20_record_task_event_sync, task_id, payload.model_dump())
+    if not result.get("found"):
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return {"status": "ok", "task_id": str(task_id), **result}
 
 
 # ---------------------------
@@ -3577,6 +3686,12 @@ async def v20_download_task_audio(task_id: UUID):
     task = await asyncio.to_thread(_v20_get_task_sync, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found.")
+    # Count each authenticated request for a real task, even if the task is not
+    # currently downloadable or the audio row is missing.
+    counted_status = await asyncio.to_thread(_v20_increment_download_attempt_sync, task_id)
+    if counted_status is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    task["status"] = counted_status
     if task.get("status") not in {"ready", "downloaded"}:
         raise HTTPException(status_code=409, detail=f"Audio is not ready (task status: {task.get('status')}).")
     stored = await asyncio.to_thread(_v20_get_task_audio_sync, task_id)
