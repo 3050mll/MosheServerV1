@@ -195,7 +195,7 @@ async def build_announcement(dt: Optional[date] = None) -> dict:
     }
 
 
-async def generate_gemini_pcm(text: str, timeout_seconds: float = 120.0) -> bytes:
+async def generate_gemini_pcm(text: str, timeout_seconds: float = 180.0) -> bytes:
     """
     Generate Hebrew speech with Gemini 2.5 Flash Preview TTS.
     The response is expected to contain raw 24kHz mono signed 16-bit PCM.
@@ -2967,6 +2967,12 @@ B. MAGEN AVRAHAM ZMANIM (ONE OR MORE TIMES, OR ALL TIMES) READ ALOUD:
    - required_services: ["zmanim_service"]
    - Do not create separate intents for individual zmanim. Use "get_zmanim" for a single time, multiple times, or all times.
    - For backward compatibility, the executor also recognizes older saved intent "get_tzait_hakochavim" with parameters.zman="tzeit_hakochavim".
+C. PLAY USER-PROVIDED TEXT ALOUD:
+   - intent: "play_custom_text"
+   - parameters.text: the exact text the user asked to hear; preserve its language and wording.
+   - parameters.read_aloud=true
+   - required_services: ["tts_service"]
+   - Do not add weather or zmanim services, do not rewrite or summarize the text, and do not invent extra spoken content.
 
 IMPORTANT RULES:
 1. Understand natural language; do not restrict requests to a fixed command list, but only identify executable services that actually exist above or in the server.
@@ -3404,7 +3410,7 @@ def _v20_get_task_audio_sync(task_id: UUID) -> Optional[tuple[bytes, dict]]:
 
 @app.post("/v20/tasks/{task_id}/execute", dependencies=[Depends(require_v20_device_token)])
 async def v20_execute_task(task_id: UUID):
-    """Prepare task audio for supported weather or Magen Avraham zmanim requests."""
+    """Prepare task audio for supported weather, Magen Avraham zmanim, or custom text playback."""
     original = await asyncio.to_thread(_v20_get_task_sync, task_id)
     if original is None:
         raise HTTPException(status_code=404, detail="Task not found.")
@@ -3440,59 +3446,81 @@ async def v20_execute_task(task_id: UUID):
 
     is_weather = intent == "get_weather_forecast_and_read_aloud"
     is_zmanim = intent in {"get_zmanim", "get_mga_zmanim", "get_tzait_hakochavim"}
-    if not is_weather and not is_zmanim:
-        raise HTTPException(
-            status_code=422,
-            detail={"error": "unsupported_intent", "message": "This executor supports date-specific weather forecasts and Magen Avraham zmanim.",
-                    "supported_intents": ["get_weather_forecast_and_read_aloud", "get_zmanim"]},
-        )
+    is_custom_text = intent == "play_custom_text"
 
-    if is_weather and params.get("read_aloud") is not True:
-        raise HTTPException(status_code=422, detail="The current weather executor requires read_aloud=true.")
-    if is_zmanim and params.get("read_aloud", True) is not True:
-        raise HTTPException(status_code=422, detail="The current Zmanim executor prepares spoken audio; read_aloud must be true.")
-
-    # Resolve known aliases to the configured default location.
-    location = params.get("location", "default")
-    normalized_location = (
-        str(location or "default")
-        .strip()
-        .casefold()
-        .replace("_", " ")
-    )
-
-    allowed_default_location_aliases = {
-        "default",
-        "default user location",
-        "user default location",
-        "configured default location",
-        LOCATION["name"].casefold(),
-        "petah tikva",
-        "פתח תקווה",
-    }
-
-    if normalized_location not in allowed_default_location_aliases:
+    if not (is_weather or is_zmanim or is_custom_text):
         raise HTTPException(
             status_code=422,
             detail={
-                "error": "unsupported_location",
-                "message": "The V20 executor only supports the configured default location.",
-                "configured_location": LOCATION["name"],
-                "received_location": location,
+                "error": "unsupported_intent",
+                "message": "This executor supports date-specific weather forecasts, Magen Avraham zmanim, and custom text playback.",
+                "supported_intents": ["get_weather_forecast_and_read_aloud", "get_zmanim", "play_custom_text"],
             },
         )
 
-    # Keep the existing weather contract unchanged; Zmanim accepts the older single-zman schema too.
-    if is_weather:
-        if normalized_services != {"weather_service", "tts_service"}:
-            raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["weather_service", "tts_service"]})
-        target_date = _v20_parse_target_date(params.get("date"))
+    if is_custom_text:
+        if normalized_services != {"tts_service"}:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "unsupported_service_plan", "expected_services": ["tts_service"]},
+            )
+        if params.get("read_aloud", True) is not True:
+            raise HTTPException(status_code=422, detail="Custom text playback requires read_aloud=true.")
+        spoken_text = params.get("text")
+        if not isinstance(spoken_text, str) or not spoken_text.strip():
+            raise HTTPException(status_code=422, detail="play_custom_text requires a non-empty parameters.text string.")
+        spoken_text = spoken_text.strip()
+        if len(spoken_text) > 4000:
+            raise HTTPException(status_code=422, detail="Custom text is too long; maximum length is 4000 characters.")
+        target_date = None
         selected_zmanim = None
     else:
-        if normalized_services not in ({"zmanim_service"}, {"zmanim_service", "tts_service"}):
-            raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["zmanim_service"]})
-        target_date = _v20_parse_target_date(params.get("date"))
-        selected_zmanim = _v20_normalize_zmanim_selection(params, intent)
+        if is_weather and params.get("read_aloud") is not True:
+            raise HTTPException(status_code=422, detail="The current weather executor requires read_aloud=true.")
+        if is_zmanim and params.get("read_aloud", True) is not True:
+            raise HTTPException(status_code=422, detail="The current Zmanim executor prepares spoken audio; read_aloud must be true.")
+
+        # Resolve known aliases to the configured default location.
+        location = params.get("location", "default")
+        normalized_location = (
+            str(location or "default")
+            .strip()
+            .casefold()
+            .replace("_", " ")
+        )
+
+        allowed_default_location_aliases = {
+            "default",
+            "default user location",
+            "user default location",
+            "configured default location",
+            LOCATION["name"].casefold(),
+            "petah tikva",
+            "פתח תקווה",
+        }
+
+        if normalized_location not in allowed_default_location_aliases:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "unsupported_location",
+                    "message": "The V20 executor only supports the configured default location.",
+                    "configured_location": LOCATION["name"],
+                    "received_location": location,
+                },
+            )
+
+        # Keep the existing weather contract unchanged; Zmanim accepts the older single-zman schema too.
+        if is_weather:
+            if normalized_services != {"weather_service", "tts_service"}:
+                raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["weather_service", "tts_service"]})
+            target_date = _v20_parse_target_date(params.get("date"))
+            selected_zmanim = None
+        else:
+            if normalized_services not in ({"zmanim_service"}, {"zmanim_service", "tts_service"}):
+                raise HTTPException(status_code=422, detail={"error": "unsupported_service_plan", "expected_services": ["zmanim_service"]})
+            target_date = _v20_parse_target_date(params.get("date"))
+            selected_zmanim = _v20_normalize_zmanim_selection(params, intent)
 
     claimed = await asyncio.to_thread(_v20_claim_task_for_execution_sync, task_id)
     if claimed is None:
@@ -3500,7 +3528,10 @@ async def v20_execute_task(task_id: UUID):
         raise HTTPException(status_code=409, detail=f"Task was already claimed or changed status to '{latest.get('status') if latest else 'missing'}'.")
 
     try:
-        if is_weather:
+        if is_custom_text:
+            # Preserve the user's exact requested words; do not append an announcement.
+            result_payload = {"custom_text": spoken_text, "language": analysis.get("language", "he")}
+        elif is_weather:
             forecast = await fetch_weather_for_date(target_date)
             spoken_text = build_weather_date_message(forecast)
             result_payload = {"forecast": forecast}
@@ -3516,7 +3547,7 @@ async def v20_execute_task(task_id: UUID):
                 "zmanim": selected_times,
             }
 
-        source_pcm = await generate_gemini_pcm(spoken_text, timeout_seconds=120.0)
+        source_pcm = await generate_gemini_pcm(spoken_text, timeout_seconds=180.0)
         esp32_pcm = await asyncio.to_thread(convert_pcm_24k_s16_to_16k_u8, source_pcm)
         duration = len(esp32_pcm) / 16000.0
         audio_info = await asyncio.to_thread(_v20_store_task_audio_sync, task_id, esp32_pcm, duration)
