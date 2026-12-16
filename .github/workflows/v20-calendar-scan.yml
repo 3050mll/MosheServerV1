@@ -1,5 +1,3 @@
-
-
 name: V20 Google Calendar Scanner
 
 "on":
@@ -14,7 +12,7 @@ concurrency:
 jobs:
   scan-calendar:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Validate configuration
@@ -31,19 +29,19 @@ jobs:
             exit 1
           }
 
-      - name: Scan Google Calendar
+      - name: Process Google Calendar requests
         env:
           SERVER_URL: ${{ secrets.V20_SERVER_URL }}
           DEVICE_TOKEN: ${{ secrets.V20_DEVICE_TOKEN }}
         run: |
           curl --silent --show-error --fail-with-body \
-            --retry 5 \
+            --retry 3 \
             --retry-all-errors \
             --retry-delay 30 \
             --retry-max-time 300 \
             --connect-timeout 20 \
-            --max-time 180 \
+            --max-time 600 \
             -X POST \
-            "${SERVER_URL%/}/v20/calendar/scan?dry_run=false" \
+            "${SERVER_URL%/}/v20/calendar/process" \
             -H "X-V20-Device-Token: ${DEVICE_TOKEN}" \
             -H "Accept: application/json"
