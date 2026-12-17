@@ -4004,7 +4004,7 @@ def _v20_cancel_expired_tasks_sync(now_utc: datetime) -> list:
                         last_error = 'Skipped automatically: scheduled_at has already passed.',
                         updated_at = NOW()
                     WHERE scheduled_at < %s
-                      AND status IN ('pending', 'preparing', 'ready', 'downloaded')
+                      AND status IN ('pending', 'preparing', 'ready', 'downloaded', 'needs_confirmation')
                     RETURNING task_id, scheduled_at, status
                     """,
                     (now_utc,),
