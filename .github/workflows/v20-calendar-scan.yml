@@ -2,7 +2,7 @@ name: V20 Google Calendar Scanner
 
 "on":
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 concurrency:
